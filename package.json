@@ -10,5 +10,12 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/xysele/magpie-plugins", "directory": "packages/zen-free" },
   "scripts": { "test": "bun test" },
-  "magpie": { "icon": "https://opencode.ai/favicon-v3.ico", "maxConcurrency": 2 }
+  "magpie": {
+    "icon": "https://opencode.ai/favicon-v3.ico",
+    "maxConcurrency": 2,
+    "options": {
+      "proxies": [],
+      "cooldownMs": 60000
+    }
+  }
 }

@@ -32,10 +32,7 @@ function configured(options) {
   for (const value of [
     options.proxies,
     options.proxy,
-    globalThis.process?.env?.ZEN_FREE_PROXY_PROXIES,
-    globalThis.process?.env?.OPENCODE_ZEN_FREE_PROXY_PROXIES,
     globalThis.process?.env?.ZEN_FREE_PROXIES,
-    globalThis.process?.env?.OPENCODE_ZEN_FREE_PROXIES,
   ]) {
     if (value === undefined) continue;
     const list = proxyList(value).map((entry) => entry.trim()).filter(Boolean);
