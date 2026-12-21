@@ -1,7 +1,7 @@
-import { ZenFreePlugin } from "./index.mjs";
+import { ZenFreeProxyPlugin } from "./index.mjs";
 import { collapseResponse } from "./stream.mjs";
 
-const hooks = await ZenFreePlugin({ project: { id: "magpie" } });
+const hooks = await ZenFreeProxyPlugin({ project: { id: "magpie" } });
 const auth = { type: "api", key: "public" };
 const models = await hooks.provider.models({ models: {} }, { auth });
 const loader = await hooks.auth.loader(async () => auth);

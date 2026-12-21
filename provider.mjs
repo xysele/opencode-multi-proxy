@@ -74,9 +74,9 @@ export function userAgent(version = OPENCODE_VERSION) {
 
 // The latest OpenCode version as `url` says it, or undefined when it can't
 // be read or isn't a release version.
-export async function latestVersion(url, current = OPENCODE_VERSION) {
+export async function latestVersion(url, current = OPENCODE_VERSION, fetcher = fetch) {
   try {
-    const response = await fetch(`${url}?current=${encodeURIComponent(current)}`, {
+    const response = await fetcher(`${url}?current=${encodeURIComponent(current)}`, {
       signal: AbortSignal.timeout(3000),
       redirect: "error",
     });
@@ -220,7 +220,7 @@ function httpURL(value) {
 function requirePublic(auth) {
   if (auth?.type !== "api" || auth.key !== "public") {
     throw new Error(
-      "OpenCode Zen Free uses the public credential. Enable its free access login method.",
+      "OpenCode Zen Free Proxy uses the public credential. Enable its free access login method.",
     );
   }
 }
@@ -703,7 +703,8 @@ export function traceHeaders(session) {
 
 async function server(_input, options = {}) {
   const proxyPool = createProxyPool({
-    proxies: options.proxies ?? options.proxy,
+    proxies: options.proxies,
+    proxy: options.proxy,
     fetchImpl: options.fetch,
     retryStatuses: options.retryStatuses,
     maxAttempts: options.maxAttempts,
@@ -732,7 +733,7 @@ async function server(_input, options = {}) {
   let versionAsk;
   async function currentVersion() {
     if (!versionURL || Date.now() - versionAt < VERSION_EVERY) return version;
-    versionAsk ??= latestVersion(versionURL, version).then((found) => {
+    versionAsk ??= latestVersion(versionURL, version, proxyPool.fetch).then((found) => {
       if (found) version = found;
       versionAt = Date.now();
       versionAsk = undefined;
@@ -807,7 +808,7 @@ async function server(_input, options = {}) {
     async config(cfg) {
       cfg.provider ??= {};
       cfg.provider[PROVIDER] ??= {
-        name: "OpenCode Zen Free",
+        name: "OpenCode Zen Free Proxy",
         npm: SDK.chat,
         api: baseURL,
         models: configModels(known),
@@ -822,7 +823,7 @@ async function server(_input, options = {}) {
         {
           type: "api",
           keyless: true,
-          label: "Zen 免费访问（密钥填 public；自己的 OpenCode Key 请加到内置的 OpenCode Zen）",
+          label: "Zen 免费访问（多代理版，密钥填 public；自己的 OpenCode Key 请加到内置的 OpenCode Zen）",
           placeholder: "public",
           async authorize() {
             return { type: "success", key: "public" };
@@ -931,7 +932,7 @@ async function server(_input, options = {}) {
         };
       },
       async usage() {
-        return { plan: "OpenCode Zen Free", windows: [] };
+        return { plan: "OpenCode Zen Free Proxy", windows: [] };
       },
     },
     provider: {

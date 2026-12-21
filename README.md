@@ -1,7 +1,8 @@
-# OpenCode Zen Free
+# OpenCode Zen Free Proxy
 
-OpenCode Zen's free models in magpie and OpenCode. Provider id:
-`opencode-zen-free`.
+OpenCode Zen's free models in magpie and OpenCode, with multi-proxy 429
+automatic failover. Provider id: `opencode-zen-free-proxy` (coexists with
+upstream `opencode-zen-free`).
 
 Since 2026-10-13 Zen's free tier answers 403 FreeTierError ("can only be
 used from within OpenCode") to a request that isn't OpenCode's. From
@@ -29,9 +30,29 @@ it, the base URL models.dev's v2 catalog gives (`/inference/openai/v1`,
 ## Install
 
 ```sh
-magpie plugin add @magpie-community/opencode-zen-free-auth
-magpie plugin login opencode-zen-free
+magpie plugin add github:xysele/magpie-plugins#zen-free-dist
+magpie plugin login opencode-zen-free-proxy
 ```
+
+## Multi-Proxy 429 Failover
+
+Set one of the following environment variables with a comma-separated,
+newline-separated, or JSON-array list of HTTP(S) proxy URLs (checked in
+order):
+
+- `ZEN_FREE_PROXY_PROXIES`
+- `OPENCODE_ZEN_FREE_PROXY_PROXIES`
+- `ZEN_FREE_PROXIES`
+- `OPENCODE_ZEN_FREE_PROXIES`
+
+Example:
+
+```sh
+export ZEN_FREE_PROXY_PROXIES="http://127.0.0.1:7890,http://127.0.0.1:7891"
+```
+
+The pool is sticky to the current working proxy and automatically cools
+down and fails over to the next proxy on HTTP `429` or network errors.
 
 ## Sign in
 
@@ -53,8 +74,8 @@ The credential is kept in OpenCode's `auth.json` or magpie's
 ## Models
 
 The plugin discovers Zen's current free models, including their context
-windows and reasoning levels. Use `opencode-zen-free/<model>`, for example
-`opencode-zen-free/big-pickle`.
+windows and reasoning levels. Use `opencode-zen-free-proxy/<model>`, for example
+`opencode-zen-free-proxy/big-pickle`.
 
 Retired models and SystemOne models are excluded. The list is asked
 again each time the host lists models (magpie does this on start and every

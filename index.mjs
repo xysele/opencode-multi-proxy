@@ -1,3 +1,3 @@
 import plugin from "./provider.mjs"
 
-export const ZenFreePlugin = plugin.server
+export const ZenFreeProxyPlugin = plugin.server

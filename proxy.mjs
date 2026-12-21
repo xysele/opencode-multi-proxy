@@ -32,6 +32,8 @@ function configured(options) {
   for (const value of [
     options.proxies,
     options.proxy,
+    globalThis.process?.env?.ZEN_FREE_PROXY_PROXIES,
+    globalThis.process?.env?.OPENCODE_ZEN_FREE_PROXY_PROXIES,
     globalThis.process?.env?.ZEN_FREE_PROXIES,
     globalThis.process?.env?.OPENCODE_ZEN_FREE_PROXIES,
   ]) {
@@ -65,7 +67,7 @@ function retryAfter(response, cooldownMs, maxCooldownMs) {
     const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
     if (Number.isFinite(ms)) return Math.max(0, Math.min(ms, maxCooldownMs));
   }
-  return cooldownMs;
+  return Math.max(0, Math.min(cooldownMs, maxCooldownMs));
 }
 
 export function createProxyPool(options = {}) {
@@ -76,12 +78,12 @@ export function createProxyPool(options = {}) {
   // A typo or a SOCKS URL leaves nothing usable; going direct would hide
   // the mistake and send the request from the wrong address.
   if (wanted.length && !proxies.length)
-    throw new Error("zen-free: no usable HTTP(S) proxy in the configured proxy list");
+    throw new Error("zen-free-proxy: no usable HTTP(S) proxy in the configured proxy list");
   // Bun's fetch is the one that knows `proxy`; going direct would defeat a
   // route the user configured, so fail with a clear error instead.
   if (proxies.length && !customFetch && typeof Bun === "undefined") {
     throw new Error(
-      "zen-free: proxy failover needs Bun's fetch (the `proxy` option); this runtime is not Bun",
+      "zen-free-proxy: proxy failover needs Bun's fetch (the `proxy` option); this runtime is not Bun",
     );
   }
 
@@ -101,14 +103,21 @@ export function createProxyPool(options = {}) {
   const cooldowns = new Array(proxies.length).fill(0);
   let current = 0;
 
-  function pick() {
-    if (cooldowns[current] <= Date.now()) return current;
-    for (let step = 1; step < proxies.length; step++) {
+  function pick(tried) {
+    const now = Date.now();
+    let fallback = -1;
+    let earliest = Infinity;
+    for (let step = 0; step < proxies.length; step++) {
       const next = (current + step) % proxies.length;
-      if (cooldowns[next] <= Date.now()) return (current = next);
+      if (tried.has(next)) continue;
+      if (cooldowns[next] <= now) return (current = next);
+      if (cooldowns[next] < earliest) {
+        earliest = cooldowns[next];
+        fallback = next;
+      }
     }
-    // Every proxy is resting: use this one rather than block forever.
-    return current;
+    // Every untried proxy is resting: use the one expiring soonest rather than block forever.
+    return fallback === -1 ? current : (current = fallback);
   }
 
   function cool(index, ms) {
@@ -116,7 +125,7 @@ export function createProxyPool(options = {}) {
   }
 
   function advance(index) {
-    current = (index + 1) % proxies.length;
+    if (current === index) current = (index + 1) % proxies.length;
   }
 
   async function proxyFetch(input, init) {
@@ -125,18 +134,19 @@ export function createProxyPool(options = {}) {
     // A streamed body can't be replayed, so it gets exactly one attempt.
     const streaming = typeof init?.body?.getReader === "function";
     const attempts = streaming ? 1 : Math.min(maxAttempts, proxies.length);
+    const tried = new Set();
     let response;
 
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const index = pick();
+      const index = pick(tried);
+      tried.add(index);
       try {
-        // respectNoProxy: false keeps an explicit proxy in effect when the
-        // host sets NO_PROXY for opencode.ai. A retry also closes the old
-        // connection, so the new proxy gets a fresh one.
+        // Pass proxy as a plain URL string: Bun 1.2.x ignores object forms
+        // and falls back to direct connections, while a string URL works
+        // across Bun 1.2+ and 1.3+ and overrides NO_PROXY.
         response = await fetchImpl(input, {
           ...init,
-          proxy: { url: proxies[index], respectNoProxy: false },
-          ...(attempt > 0 ? { keepalive: false } : {}),
+          proxy: proxies[index],
         });
       } catch (error) {
         // The caller asked to stop: don't hide that behind another proxy.

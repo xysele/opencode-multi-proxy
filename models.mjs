@@ -1,4 +1,4 @@
-export const PROVIDER = "opencode-zen-free";
+export const PROVIDER = "opencode-zen-free-proxy";
 export const SDK = {
   chat: "@ai-sdk/openai-compatible",
   responses: "@ai-sdk/openai",
