@@ -33,18 +33,23 @@ To keep this plugin installable alongside upstream `@magpie-community/opencode-z
 
 ## Syncing Upstream & Releasing
 
-1. On `main`, fetch and merge upstream:
+Do **not** run a full `git merge upstream/main`: that pulls in upstream `.github/workflows/*` commits (which fail to push without `workflow` token scope and trigger unwanted CI on this fork) as well as unrelated packages. Sync **only** `packages/zen-free/`:
+
+1. On `main`, fetch upstream and inspect changes to `packages/zen-free`:
    ```sh
    git fetch upstream main
-   git merge upstream/main
+   git log --oneline main..upstream/main -- packages/zen-free
+   git diff main..upstream/main -- packages/zen-free
    ```
-2. Resolve any conflicts in `packages/zen-free/` while preserving the coexistence invariants and `proxy.mjs` wiring above.
+2. Apply upstream updates strictly inside `packages/zen-free/` (e.g., via `git checkout upstream/main -- packages/zen-free` or selective patching, then re-applying/preserving the coexistence invariants and `proxy.mjs` wiring above). Never add or modify `.github/workflows/`.
 3. Run tests in `packages/zen-free/`:
    ```sh
    bun test
    ```
-4. Update `zen-free-dist` via subtree split (clean fast-forward when `main` merges `upstream/main`):
+4. Commit on `main`, update `zen-free-dist` via subtree split, and push:
    ```sh
+   git add packages/zen-free/
+   git commit -m "zen-free-proxy: sync upstream packages/zen-free"
    SPLIT=$(git subtree split --prefix=packages/zen-free HEAD)
    git branch -f zen-free-dist "$SPLIT"
    git push origin main zen-free-dist
