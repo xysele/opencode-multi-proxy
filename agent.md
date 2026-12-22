@@ -7,7 +7,6 @@ This repository is a single-plugin fork of upstream `magpie-community/plugins`'s
 - `origin`: `https://github.com/xysele/magpie-plugins`
 - `upstream`: `https://github.com/magpie-community/plugins` (monorepo; this plugin corresponds to `packages/zen-free/`)
 - `main`: Single-plugin root branch (installable directly via `magpie plugin add github:xysele/magpie-plugins`). Its git history is the `git subtree split --prefix=packages/zen-free` history of upstream, so it shares common ancestors with upstream's `packages/zen-free` without carrying `.github/workflows` or other unrelated packages.
-- `zen-free-dist`: Kept fast-forwarded to the same commit as `main` for backward compatibility with existing `#zen-free-dist` installs.
 
 ## Coexistence Invariants (Do Not Revert When Syncing Upstream)
 
@@ -51,8 +50,7 @@ Do **not** run `git merge upstream/main` directly (upstream is a monorepo with `
    ```sh
    bun test
    ```
-5. Fast-forward `zen-free-dist` to `main` and push both:
+5. Push `main`:
    ```sh
-   git branch -f zen-free-dist main
-   git push origin main zen-free-dist
+   git push origin main
    ```
