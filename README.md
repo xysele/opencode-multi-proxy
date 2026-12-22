@@ -8,9 +8,11 @@ OpenCode Zen 免费模型插件（多代理 429 自动切换版），基于上�
 ## 安装与登录
 
 ```sh
-magpie plugin add github:xysele/magpie-plugins#zen-free-dist
+magpie plugin add github:xysele/magpie-plugins
 magpie plugin login opencode-zen-free-proxy
 ```
+
+> 注：`main` 分支根目录即为插件本身（`zen-free-dist` 与 `main` 保持同步，兼容旧安装地址）。
 
 登录时无需个人 Key，直接启用免费访问（或填写 `public`）。安装后通过 `opencode-zen-free-proxy/<model>` 使用（例如 `opencode-zen-free-proxy/big-pickle`）。
 

@@ -8,7 +8,7 @@
   "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "provider.mjs", "proxy.mjs", "models.mjs", "stream.mjs", "tool-response.mjs", "README.md", "LICENSE"],
   "keywords": ["opencode", "opencode-plugin", "zen", "free", "proxy", "magpie"],
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/xysele/magpie-plugins", "directory": "packages/zen-free" },
+  "repository": { "type": "git", "url": "https://github.com/xysele/magpie-plugins" },
   "scripts": { "test": "bun test" },
   "magpie": {
     "icon": "https://opencode.ai/favicon-v3.ico",
