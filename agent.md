@@ -4,9 +4,9 @@ This repository is a single-plugin fork of upstream `magpie-community/plugins`'s
 
 ## Repository & Branch Layout
 
-- `origin`: `https://github.com/xysele/magpie-plugins`
+- `origin`: `https://github.com/xysele/opencode-zen-free-proxy-auth` (standalone non-fork repo)
 - `upstream`: `https://github.com/magpie-community/plugins` (monorepo; this plugin corresponds to `packages/zen-free/`)
-- `main`: Single-plugin root branch (installable directly via `magpie plugin add github:xysele/magpie-plugins`). Its git history is the `git subtree split --prefix=packages/zen-free` history of upstream, so it shares common ancestors with upstream's `packages/zen-free` without carrying `.github/workflows` or other unrelated packages.
+- `main`: Single-plugin root branch (installable directly via `magpie plugin add github:xysele/opencode-zen-free-proxy-auth`). Its git history is the `git subtree split --prefix=packages/zen-free` history of upstream, so it shares common ancestors with upstream's `packages/zen-free` without carrying `.github/workflows` or other unrelated packages.
 
 ## Coexistence Invariants (Do Not Revert When Syncing Upstream)
 
@@ -16,7 +16,7 @@ To keep this plugin installable alongside upstream `@magpie-community/opencode-z
   - `"name": "@xysele/opencode-zen-free-proxy-auth"`
   - `"files"` must include `"proxy.mjs"` (alongside upstream's `"opencode.mjs"`, `"opencode2.mjs"`, etc.)
   - `"magpie.options"` must keep `{ "proxies": [], "cooldownMs": 60000 }`
-  - `"repository"` points to `https://github.com/xysele/magpie-plugins` (no `directory` field)
+  - `"repository"` points to `https://github.com/xysele/opencode-zen-free-proxy-auth` (no `directory` field)
 - `models.mjs`:
   - `export const PROVIDER = "opencode-zen-free-proxy"`
 - `index.mjs` & `opencode.mjs`:

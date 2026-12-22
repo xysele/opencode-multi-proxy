@@ -8,7 +8,7 @@ OpenCode Zen 免费模型插件（多代理 429 自动切换版），基于上�
 ## 安装与登录
 
 ```sh
-magpie plugin add github:xysele/magpie-plugins
+magpie plugin add github:xysele/opencode-zen-free-proxy-auth
 magpie plugin login opencode-zen-free-proxy
 ```
 
