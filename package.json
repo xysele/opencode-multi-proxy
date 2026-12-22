@@ -1,5 +1,5 @@
 {
-  "name": "@xysele/opencode-zen-free-proxy-auth",
+  "name": "@xysele/opencode-multi-proxy",
   "version": "0.1.35",
   "description": "OpenCode Zen free models through the public credential, with multi-proxy 429 failover and native streaming protocols",
   "type": "module",
@@ -8,7 +8,7 @@
   "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "provider.mjs", "proxy.mjs", "models.mjs", "stream.mjs", "tool-response.mjs", "README.md", "LICENSE"],
   "keywords": ["opencode", "opencode-plugin", "zen", "free", "proxy", "magpie"],
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/xysele/opencode-zen-free-proxy-auth" },
+  "repository": { "type": "git", "url": "https://github.com/xysele/opencode-multi-proxy" },
   "scripts": { "test": "bun test" },
   "magpie": {
     "icon": "https://opencode.ai/favicon-v3.ico",

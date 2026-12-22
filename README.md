@@ -2,17 +2,17 @@
 
 OpenCode Zen 免费模型插件（多代理 429 自动切换版），基于上游 `@magpie-community/opencode-zen-free-auth` 同步维护。
 
-- 包名：`@xysele/opencode-zen-free-proxy-auth`
-- Provider ID：`opencode-zen-free-proxy`（可与上游 `opencode-zen-free` 同时安装并存）
+- 包名：`@xysele/opencode-multi-proxy`
+- Provider ID：`opencode-multi-proxy`（可与上游 `opencode-zen-free` 同时安装并存）
 
 ## 安装与登录
 
 ```sh
-magpie plugin add github:xysele/opencode-zen-free-proxy-auth
-magpie plugin login opencode-zen-free-proxy
+magpie plugin add github:xysele/opencode-multi-proxy
+magpie plugin login opencode-multi-proxy
 ```
 
-登录时无需个人 Key，直接启用免费访问（或填写 `public`）。安装后通过 `opencode-zen-free-proxy/<model>` 使用（例如 `opencode-zen-free-proxy/big-pickle`）。
+登录时无需个人 Key，直接启用免费访问（或填写 `public`）。安装后通过 `opencode-multi-proxy/<model>` 使用（例如 `opencode-multi-proxy/big-pickle`）。
 
 ## 配置多代理（429 自动切换）
 
@@ -23,7 +23,7 @@ magpie plugin login opencode-zen-free-proxy
 在 Magpie 客户端的插件列表中打开本插件的 **选项（Options）**，或使用 CLI 设置：
 
 ```sh
-magpie plugin options @xysele/opencode-zen-free-proxy-auth '{
+magpie plugin options @xysele/opencode-multi-proxy '{
   "proxies": [
     "http://user1:pass1@1.2.3.4:8080",
     "http://user2:pass2@5.6.7.8:8080"

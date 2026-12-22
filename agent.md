@@ -1,24 +1,24 @@
-# Agent Maintenance Guide (`zen-free-proxy`)
+# Agent Maintenance Guide (`opencode-multi-proxy`)
 
 This repository is a single-plugin fork of upstream `magpie-community/plugins`'s `packages/zen-free` subdirectory, with multi-proxy HTTP 429 automatic failover and distinct identifiers so it can coexist side-by-side with the upstream plugin in Magpie.
 
 ## Repository & Branch Layout
 
-- `origin`: `https://github.com/xysele/opencode-zen-free-proxy-auth` (standalone non-fork repo)
+- `origin`: `https://github.com/xysele/opencode-multi-proxy` (standalone non-fork repo)
 - `upstream`: `https://github.com/magpie-community/plugins` (monorepo; this plugin corresponds to `packages/zen-free/`)
-- `main`: Single-plugin root branch (installable directly via `magpie plugin add github:xysele/opencode-zen-free-proxy-auth`). Its git history is the `git subtree split --prefix=packages/zen-free` history of upstream, so it shares common ancestors with upstream's `packages/zen-free` without carrying `.github/workflows` or other unrelated packages.
+- `main`: Single-plugin root branch (installable directly via `magpie plugin add github:xysele/opencode-multi-proxy`). Its git history is the `git subtree split --prefix=packages/zen-free` history of upstream, so it shares common ancestors with upstream's `packages/zen-free` without carrying `.github/workflows` or other unrelated packages.
 
 ## Coexistence Invariants (Do Not Revert When Syncing Upstream)
 
 To keep this plugin installable alongside upstream `@magpie-community/opencode-zen-free-auth`, preserve these identifiers on every upstream merge:
 
 - `package.json`:
-  - `"name": "@xysele/opencode-zen-free-proxy-auth"`
+  - `"name": "@xysele/opencode-multi-proxy"`
   - `"files"` must include `"proxy.mjs"` (alongside upstream's `"opencode.mjs"`, `"opencode2.mjs"`, etc.)
   - `"magpie.options"` must keep `{ "proxies": [], "cooldownMs": 60000 }`
-  - `"repository"` points to `https://github.com/xysele/opencode-zen-free-proxy-auth` (no `directory` field)
+  - `"repository"` points to `https://github.com/xysele/opencode-multi-proxy` (no `directory` field)
 - `models.mjs`:
-  - `export const PROVIDER = "opencode-zen-free-proxy"`
+  - `export const PROVIDER = "opencode-multi-proxy"`
 - `index.mjs` & `opencode.mjs`:
   - Export name: `ZenFreeProxyPlugin`
 - `provider.mjs`:
@@ -46,6 +46,7 @@ Do **not** run `git merge upstream/main` directly (upstream is a monorepo with `
    git merge "$UPSTREAM_ZEN"
    ```
 3. Resolve any conflicts while preserving the coexistence invariants and `proxy.mjs` wiring above.
+   - **`README.md` conflicts**: Since our `README.md` is intentionally rewritten in Chinese and differs completely from upstream's, keep ours directly with `git checkout --ours README.md && git add README.md` (only check upstream's diff if a major new requirement needs noting).
 4. Run tests:
    ```sh
    bun test
