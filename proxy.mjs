@@ -55,9 +55,26 @@ function validProxies(values) {
   return proxies;
 }
 
-// A retryable response's cooldown: Retry-After in seconds or as a date,
-// capped so a bad one can't bench a proxy for long, else the default.
+// Redact proxy credentials before logging: http://user:pass@1.2.3.4:8080/ -> http://***@1.2.3.4:8080
+export function redactProxy(value) {
+  try {
+    const url = new URL(value);
+    const auth = url.username || url.password ? "***@" : "";
+    return `${url.protocol}//${auth}${url.host}`;
+  } catch {
+    return String(value).replace(/\/\/[^/]*@/, "//***@");
+  }
+}
+
+// A retryable response's cooldown: retry-after-ms first (as OpenCode 2.4.4
+// reads it), then Retry-After in seconds or as a date, capped so a bad one
+// can't bench a proxy for long, else the default.
 function retryAfter(response, cooldownMs, maxCooldownMs) {
+  const msHeader = response.headers?.get?.("retry-after-ms");
+  if (msHeader) {
+    const ms = Number(msHeader);
+    if (Number.isFinite(ms)) return Math.max(0, Math.min(ms, maxCooldownMs));
+  }
   const header = response.headers?.get?.("retry-after");
   if (header) {
     const seconds = Number(header);
@@ -70,6 +87,7 @@ function retryAfter(response, cooldownMs, maxCooldownMs) {
 export function createProxyPool(options = {}) {
   const customFetch = options.fetchImpl !== undefined || options.fetch !== undefined;
   const fetchImpl = options.fetchImpl ?? options.fetch ?? globalThis.fetch;
+  const log = typeof options.logger === "function" ? options.logger : options.logger === null ? null : console.error;
   const wanted = configured(options);
   const proxies = validProxies(wanted);
   // A typo or a SOCKS URL leaves nothing usable; going direct would hide
@@ -95,6 +113,16 @@ export function createProxyPool(options = {}) {
     1,
     Math.floor(Number(options.maxAttempts) || proxies.length || 1),
   );
+
+  if (log) {
+    if (proxies.length) {
+      log(
+        `[opencode-multi-proxy] proxy pool initialized: ${proxies.length} proxy(ies) [${proxies.map(redactProxy).join(", ")}], cooldownMs=${cooldownMs}`,
+      );
+    } else {
+      log("[opencode-multi-proxy] proxy pool initialized: 0 proxies configured (using default/direct route)");
+    }
+  }
 
   // When each proxy may be used again, and the one to prefer.
   const cooldowns = new Array(proxies.length).fill(0);
@@ -137,6 +165,7 @@ export function createProxyPool(options = {}) {
     for (let attempt = 0; attempt < attempts; attempt++) {
       const index = pick(tried);
       tried.add(index);
+      const label = `#${index + 1}/${proxies.length} (${redactProxy(proxies[index])})`;
       try {
         // Pass proxy as a plain URL string: Bun 1.2.x ignores object forms
         // and falls back to direct connections, while a string URL works
@@ -150,6 +179,11 @@ export function createProxyPool(options = {}) {
         if (init?.signal?.aborted) throw error;
         cool(index, cooldownMs);
         advance(index);
+        if (log) {
+          const reason = error?.code || error?.message || String(error);
+          const action = attempt + 1 < attempts ? "retrying next proxy" : "all attempts failed";
+          log(`[opencode-multi-proxy] proxy ${label} network error (${reason}), cooldown ${cooldownMs}ms, ${action}`);
+        }
         if (attempt + 1 >= attempts) throw error;
         continue;
       }
@@ -157,11 +191,19 @@ export function createProxyPool(options = {}) {
       // A real answer (even an error) ends the failover: don't retry it.
       if (!statuses.includes(response.status)) {
         current = index;
+        if (log && attempt > 0) {
+          log(`[opencode-multi-proxy] failover succeeded via proxy ${label} (HTTP ${response.status})`);
+        }
         return response;
       }
 
-      cool(index, retryAfter(response, cooldownMs, maxCooldownMs));
+      const waitMs = retryAfter(response, cooldownMs, maxCooldownMs);
+      cool(index, waitMs);
       advance(index);
+      if (log) {
+        const action = attempt + 1 < attempts ? "switching to next proxy" : "all proxies exhausted";
+        log(`[opencode-multi-proxy] proxy ${label} returned HTTP ${response.status} (cooldown ${waitMs}ms), ${action}`);
+      }
       // The last response goes back as it is, so the caller can read the
       // real 429 body; only a response being retried is cancelled.
       if (attempt + 1 >= attempts) return response;

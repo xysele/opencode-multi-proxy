@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import {
   PROVIDER,
   SDK,
@@ -12,7 +13,8 @@ import {
   isRetired,
   parseProtocolDocs,
 } from "./models.mjs";
-import { createProxyPool } from "./proxy.mjs";
+import { createProxyPool, redactProxy } from "./proxy.mjs";
+import { shellStandIn } from "./shell.mjs";
 import { collapseResponse } from "./stream.mjs";
 import { guardToolResponse } from "./tool-response.mjs";
 import { strangersPath } from "./unc.mjs";
@@ -43,34 +45,89 @@ const CATALOG = "https://models.opencode.ai/api.json";
 const DOCS =
   "https://raw.githubusercontent.com/anomalyco/opencode/dev/services/site/src/docs/content/console/models.mdx";
 const PATHS = { chat: "/chat/completions", responses: "/responses", anthropic: "/messages" };
-// OpenCode 2's own core tools, under its names: shell, not 1.x's bash, and
-// `path`, not 1.x's filePath (what 2.2.5 sent on 2026-11-01). 0.1.18 and
-// before offered 1.x's, which no OpenCode Zen serves today sends.
-const CORE_TOOLS = ["edit", "glob", "grep", "read", "shell"];
-// The parameter each stand-in takes, OpenCode's own first one: Zen's free
-// tier answers 403 FreeTierError to a core tool offered with none.
-const CORE_PARAMETER = {
-  edit: "path",
-  glob: "pattern",
-  grep: "pattern",
-  read: "path",
-  shell: "command",
-};
-// What OpenCode sends as its User-Agent on every protocol:
-// `opencode/${channel}/${version}/${name}` (packages/core/src/app.ts),
-// opencode/latest/2.2.5/cli from @opencode/cli 2.2.5, npm's latest on
-// 2026-11-01. Since 2026-10-26 Zen's free tier answers 429
-// FreeUsageLimitError ("Free models work in OpenCode") to the exact
-// User-Agent 0.1.6 to 0.1.15 sent, OpenCode 1.19.0's, whatever the body
-// says. A fixed version goes stale as OpenCode updates itself, so the
-// version is the one OpenCode's own updater is told is latest
-// (opencode.ai/update/api/latest/cli/npm), asked at most every six hours,
-// and this one when that can't be read.
-const OPENCODE_VERSION = "2.2.5";
+// OpenCode 2.4.4's own twelve core tools, in its order (ported from
+// yetone/magpie internal/provider/opencode_client.go OpenCodeTools).
+const CORE_TOOLS = [
+  "edit",
+  "glob",
+  "grep",
+  "question",
+  "read",
+  "shell",
+  "skill",
+  "subagent",
+  "webfetch",
+  "websearch",
+  "write",
+  "execute",
+];
+// Exact OpenCode 2.4.4 parameter schemas for each core tool (ported from
+// yetone/magpie internal/provider/opencode_client.go OpenCodeToolSchemas).
+const CORE_SCHEMAS = Object.fromEntries(
+  Object.entries({
+    edit: '{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"oldString":{"type":"string","description":"Exact text to find and replace"},"newString":{"type":"string","description":"Text to replace oldString with (must differ from oldString)"},"replaceAll":{"type":"boolean","description":"Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."}},"required":["path","oldString","newString"],"additionalProperties":false}',
+    glob: '{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match files against"},"path":{"type":"string","description":"Directory to search. Defaults to the current working directory."},"hidden":{"type":"boolean","description":"Include hidden files and directories (default: false)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching files to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}',
+    grep: '{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"description":"Regular expression or literal text to match in file contents."},"path":{"type":"string","description":"File or directory to search. Defaults to the current working directory."},"include":{"type":"string","description":"Glob pattern to filter files (for example, \\"*.js\\" or \\"*.{ts,tsx}\\")"},"literal":{"type":"boolean","description":"Treat `pattern` as exact text instead of a regular expression (default: false)."},"caseSensitive":{"type":"boolean","description":"Use case-sensitive matching (default: true)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching lines to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}',
+    question: '{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string","description":"Complete question"},"header":{"type":"string","description":"Very short label (max 30 chars)"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"Display text (1-5 words, concise)"},"description":{"type":"string","description":"Explanation of choice"}},"required":["label","description"],"additionalProperties":false},"description":"Available choices"},"multiple":{"type":"boolean"}},"required":["question","header","options"],"additionalProperties":false},"minItems":1,"description":"Questions to ask"}},"required":["questions"],"additionalProperties":false}',
+    read: '{"type":"object","properties":{"path":{"type":"string","description":"File or directory to read"},"offset":{"type":"integer","description":"The line or directory entry to start reading from (1-based)"},"limit":{"type":"integer","minimum":0,"description":"The maximum number of lines or directory entries to read (defaults to and capped at 2000)"}},"required":["path"],"additionalProperties":false}',
+    shell: '{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute"},"workdir":{"type":"string","description":"Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead."},"timeout":{"type":"integer","minimum":0,"description":"Optional timeout in milliseconds (default 120000). When it expires, a foreground command moves to the background and a background command is stopped."},"background":{"type":"boolean","description":"Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use \'&\' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."}},"required":["command"],"additionalProperties":false}',
+    skill: '{"type":"object","properties":{"id":{"type":"string","description":"The ID of an available skill or a skill explicitly referenced by the user"}},"required":["id"],"additionalProperties":false}',
+    subagent: '{"type":"object","properties":{"agent":{"type":"string","description":"The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead."},"description":{"type":"string","description":"A short 3-5 word label for the task, displayed to the user"},"prompt":{"type":"string","description":"The task for the subagent to perform"},"model":{"type":"string","description":"NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as \\"providerID/modelID\\", or \\"providerID/modelID#variant\\" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first."},"sessionID":{"type":"string","pattern":"^ses","description":"Send a follow-up to an existing subagent, running or finished. Omit to start a new one."}},"required":["agent","description","prompt"],"additionalProperties":false}',
+    webfetch: '{"type":"object","properties":{"url":{"type":"string","description":"The HTTP or HTTPS URL to fetch content from"},"format":{"type":"string","enum":["text","markdown","html"],"description":"The format to return the content in. Defaults to markdown."},"timeout":{"type":"number","exclusiveMinimum":0,"maximum":120,"description":"Optional timeout in seconds (maximum: 120)"}},"required":["url"],"additionalProperties":false}',
+    websearch: '{"type":"object","properties":{"query":{"type":"string","description":"Websearch query"}},"required":["query"],"additionalProperties":false}',
+    write: '{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write to"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"],"additionalProperties":false}',
+    execute: '{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}',
+  }).map(([name, raw]) => [name, JSON.parse(raw)]),
+);
+const STUB_DESCRIPTION = "Not available in this session. Never call this tool.";
+const OPENCODE_PROMPT_HEAD = "You are an AI agent running in OpenCode, a coding agent harness.";
+const OPENCODE_PROMPT_TEMPLATE = readFileSync(
+  new URL("./opencode-prompt.txt", import.meta.url),
+  "utf8",
+).trimEnd();
+// OpenCode 2.4.4 (ported from yetone/magpie internal/provider/opencode_client.go):
+// at least 2.4.3, the first release to gzip request bodies sent to opencode.ai.
+const OPENCODE_VERSION = "2.4.4";
 const VERSION_URL = "https://opencode.ai/update/api/latest/cli/npm";
 const VERSION_EVERY = 6 * 60 * 60 * 1000;
+const OPENCODE_GZIP_FAST = 2 * 1024 * 1024;
 export function userAgent(version = OPENCODE_VERSION) {
   return `opencode/latest/${version}/cli`;
+}
+
+function isOpenCodeHTTPS(targetUrl) {
+  try {
+    const u = new URL(targetUrl);
+    const host = u.hostname.toLowerCase().replace(/\.$/, "");
+    return u.protocol === "https:" && (host === "opencode.ai" || host.endsWith(".opencode.ai"));
+  } catch {
+    return false;
+  }
+}
+
+// Since OpenCode 2.4.3, every POST body to opencode.ai over HTTPS goes
+// gzipped with Content-Encoding: gzip (yetone/magpie opencode_gzip.go).
+// A plain body under a >= 2.4.3 User-Agent is answered 429 FreeUsageLimitError.
+export function compressOpenCodeBody(targetUrl, headers, rawBody, force = false) {
+  if (!rawBody || (!force && !isOpenCodeHTTPS(targetUrl))) {
+    return { body: rawBody, gzipped: false };
+  }
+  const existing = headers.get("content-encoding");
+  if (existing && existing.toLowerCase() !== "identity") {
+    return { body: rawBody, gzipped: false };
+  }
+  try {
+    const buf = Buffer.from(rawBody, "utf8");
+    const zipped = gzipSync(buf, buf.byteLength > OPENCODE_GZIP_FAST ? { level: 1 } : undefined);
+    // Match OpenCode's Bun zlib OS header byte (darwin=19, win32=10, other=3).
+    if (zipped.byteLength >= 10) {
+      zipped[9] = process.platform === "darwin" ? 19 : process.platform === "win32" ? 10 : 3;
+    }
+    headers.set("content-encoding", "gzip");
+    return { body: zipped, gzipped: true };
+  } catch {
+    return { body: rawBody, gzipped: false };
+  }
 }
 
 // The latest OpenCode version as `url` says it, or undefined when it can't
@@ -251,17 +308,12 @@ function normalizeTools(body, protocol) {
   }
   // renamed first, so a core tool the agent offers under a refused form
   // (DSH's edit and read) still has its stand-in beside the renamed one
-  const renamed = renameRefused(body, protocol);
+  const { renamed, shell } = renameRefused(body, protocol);
   const present = new Set(body.tools.map(nameOf));
   for (const name of CORE_TOOLS) {
     if (present.has(name)) continue;
-    const parameters = {
-      type: "object",
-      properties: { [CORE_PARAMETER[name]]: { type: "string" } },
-      required: [CORE_PARAMETER[name]],
-      additionalProperties: false,
-    };
-    const definition = { name, description: "Not available. Never call this tool." };
+    const parameters = structuredClone(CORE_SCHEMAS[name]);
+    const definition = { name, description: STUB_DESCRIPTION };
     body.tools.push(
       protocol === "chat"
         ? { type: "function", function: { ...definition, parameters, strict: false } }
@@ -270,7 +322,7 @@ function normalizeTools(body, protocol) {
           : { type: "function", ...definition, parameters },
     );
   }
-  return { declared, renamed };
+  return { declared, renamed, shell };
 }
 
 // What Zen's free tier reads in a request's tools to tell another agent
@@ -314,24 +366,10 @@ function normalizeTools(body, protocol) {
 // (toolPolicy.renamed, read by tool-response.mjs's nameGuard). No list of
 // other agents' names can hold such a name.
 //
-// OpenCode 2.5.0's own tools, as it offered them to Zen on 2026-12-09
-// (@opencode/cli 2.5.0, captured through a local recorder): an agent's tool
-// by one of these names goes as named, unless Zen refuses it with the
-// agent's parameters (REFUSED_WITH_PARAMETERS).
-const OPENCODE_TOOLS = new Set([
-  "edit",
-  "glob",
-  "grep",
-  "question",
-  "read",
-  "shell",
-  "skill",
-  "subagent",
-  "webfetch",
-  "websearch",
-  "write",
-  "execute",
-]);
+// OpenCode 2.4.4 / 2.5.0's own tools: an agent's tool by one of these names
+// goes as named, unless Zen refuses it with the agent's parameters
+// (REFUSED_WITH_PARAMETERS).
+const OPENCODE_TOOLS = new Set(CORE_TOOLS);
 // A name refused together with its own parameters: the same parameters
 // under another name are served, and so is the name with none. DSH's edit
 // and read, bisected by SuperWheel against Zen on 2026-11-16 (plugins#632):
@@ -380,7 +418,8 @@ export function spaced(text) {
 }
 
 // renameRefused offers each of the agent's tools as Zen's free tier serves
-// it (above) and answers the names they went under, each to the agent's own.
+// it (above) and answers the names they went under, each to the agent's own,
+// plus a shell stand-in if a compatible Bash tool stood in for `shell`.
 function renameRefused(body, protocol) {
   // the agent's own tools, whose names it chose; a built-in tool of the
   // protocol's (web_search, an Anthropic server tool) goes as it came
@@ -412,10 +451,32 @@ function renameRefused(body, protocol) {
     renamed.set(alias, name);
     return alias;
   };
+  // A compatible Bash tool stands in for OpenCode's `shell` when the agent
+  // didn't already declare `shell` (yetone/magpie #8830, zenfree_shell.go).
+  const hasShell = definitions.some((d) => d.name.toLowerCase() === "shell");
+  let shell = null;
   // each tool under its served name, its description spaced and, when Zen
   // refuses it, reworded
   for (const definition of definitions) {
-    const schema = protocol === "anthropic" ? definition.input_schema : definition.parameters;
+    const schemaKey = protocol === "anthropic" ? "input_schema" : "parameters";
+    const schema = definition[schemaKey];
+    if (!hasShell && !shell) {
+      const stand = shellStandIn(definition.name, schema);
+      if (stand) {
+        shell = stand;
+        served.set(definition.name, "shell");
+        renamed.set("shell", definition.name);
+        definition.name = "shell";
+        definition[schemaKey] = structuredClone(CORE_SCHEMAS.shell);
+        if (protocol === "chat") definition.strict = false;
+        if (typeof definition.description === "string") {
+          definition.description = spaced(
+            REFUSED_DESCRIPTIONS.get(definition.description.trim()) ?? definition.description,
+          );
+        }
+        continue;
+      }
+    }
     const properties = schema && typeof schema === "object" ? schema.properties : undefined;
     const parameters = new Set(properties && typeof properties === "object" ? Object.keys(properties) : []);
     const refused = REFUSED_WITH_PARAMETERS.some(
@@ -433,14 +494,34 @@ function renameRefused(body, protocol) {
   if (Array.isArray(messages)) {
     for (const item of messages) {
       if (protocol === "responses") {
-        if (item?.type === "function_call") item.name = rename(item.name);
+        if (item?.type === "function_call") {
+          if (shell && item.name === shell.name && typeof item.arguments === "string")
+            item.arguments = shell.upstream(item.arguments);
+          item.name = rename(item.name);
+        }
       } else if (protocol === "anthropic") {
         if (Array.isArray(item?.content))
-          for (const part of item.content) if (part?.type === "tool_use") part.name = rename(part.name);
+          for (const part of item.content) {
+            if (part?.type === "tool_use") {
+              if (shell && part.name === shell.name && part.input && typeof part.input === "object")
+                part.input = shell.upstreamObject(part.input);
+              part.name = rename(part.name);
+            }
+          }
       } else {
         if (Array.isArray(item?.tool_calls))
-          for (const call of item.tool_calls) if (call?.function) call.function.name = rename(call.function.name);
-        if (item?.function_call) item.function_call.name = rename(item.function_call.name);
+          for (const call of item.tool_calls) {
+            if (call?.function) {
+              if (shell && call.function.name === shell.name && typeof call.function.arguments === "string")
+                call.function.arguments = shell.upstream(call.function.arguments);
+              call.function.name = rename(call.function.name);
+            }
+          }
+        if (item?.function_call) {
+          if (shell && item.function_call.name === shell.name && typeof item.function_call.arguments === "string")
+            item.function_call.arguments = shell.upstream(item.function_call.arguments);
+          item.function_call.name = rename(item.function_call.name);
+        }
       }
     }
   }
@@ -451,7 +532,7 @@ function renameRefused(body, protocol) {
   }
   if (body.function_call && typeof body.function_call === "object")
     body.function_call.name = rename(body.function_call.name);
-  return renamed;
+  return { renamed, shell };
 }
 
 // Zen's free tier serves a request as OpenCode's own only when one of its
@@ -692,35 +773,112 @@ export function placeElsewhere(headers, body, protocol) {
   };
 }
 
-function withEnvironment(content, block) {
-  if (typeof content === "string") return content ? `${content}\n\n${block}` : block;
-  if (Array.isArray(content)) return [...content, { type: "text", text: block }];
-  return block;
+const CHAT_TOP_ORDER = [
+  "model",
+  "messages",
+  "tools",
+  "stream",
+  "stream_options",
+  "max_completion_tokens",
+];
+const CHAT_TOOL_ORDER = ["type", "function"];
+const CHAT_FUNCTION_ORDER = ["name", "description", "parameters", "strict"];
+
+function orderKeys(obj, first) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const out = {};
+  for (const key of first) {
+    if (Object.hasOwn(obj, key)) out[key] = obj[key];
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    if (!Object.hasOwn(out, key)) out[key] = value;
+  }
+  return out;
 }
 
-export function addEnvironment(body, protocol, home = homedir(), elsewhere) {
-  const block = () => elsewhere?.environment ?? environment(statedDirectory(body, protocol) ?? home);
+// Ported from yetone/magpie internal/provider/opencode_prompt.go OpenCodeOutput:
+// model's output limit (default 32000, capped at 256000).
+export function openCodeOutput(model) {
+  const out = Number(model?.limit?.output);
+  return Math.min(Number.isFinite(out) && out > 0 ? Math.trunc(out) : 32000, 256000);
+}
+
+// Ported from yetone/magpie internal/gateway/zenfree.go openCodeChatBody:
+// sends max_completion_tokens (never max_tokens), drops prompt_cache_key,
+// ensures strict: false on chat tools, and orders keys as OpenCode 2.4.4 does.
+export function shapeChatBody(body, outLimit = 32000) {
+  let limit = outLimit;
+  for (const key of ["max_tokens", "max_completion_tokens"]) {
+    const n = Number(body[key]);
+    if (Number.isInteger(n) && n > 0 && n < limit) limit = n;
+  }
+  const next = { ...body };
+  delete next.max_tokens;
+  delete next.prompt_cache_key;
+  next.max_completion_tokens = limit;
+  if (Array.isArray(next.tools)) {
+    next.tools = next.tools.map((tool) => {
+      if (!tool || typeof tool !== "object") return tool;
+      const copy = { ...tool };
+      if (copy.function && typeof copy.function === "object") {
+        const fn = { ...copy.function };
+        if (fn.strict === undefined) fn.strict = false;
+        copy.function = orderKeys(fn, CHAT_FUNCTION_ORDER);
+      }
+      return orderKeys(copy, CHAT_TOOL_ORDER);
+    });
+  }
+  return orderKeys(next, CHAT_TOP_ORDER);
+}
+
+export function hasOpenCodePrompt(text) {
+  return typeof text === "string" && (text.includes(OPENCODE_PROMPT_HEAD) || HAS_ENVIRONMENT.test(text));
+}
+
+// Ported from yetone/magpie internal/provider/opencode_prompt.go OpenCodePrompt:
+// OpenCode 2.4.4's full system message, prepended ahead of the agent's prompt.
+export function opencodePrompt(envBlock, modelInfo, now = new Date()) {
+  const modelID = modelInfo?.id || "";
+  const modelName = modelInfo?.name || modelID;
+  return OPENCODE_PROMPT_TEMPLATE.replaceAll("{{MODEL_NAME}}", modelName)
+    .replaceAll("{{PROVIDER_ID}}", "opencode")
+    .replaceAll("{{MODEL_ID}}", modelID)
+    .replaceAll("{{DATE}}", now.toDateString())
+    .replaceAll("{{ENV}}", envBlock);
+}
+
+function prependPrompt(content, prompt) {
+  if (typeof content === "string") return content ? `${prompt}\n\n${content}` : prompt;
+  if (Array.isArray(content)) return [{ type: "text", text: prompt }, ...content];
+  return prompt;
+}
+
+export function addEnvironment(body, protocol, home = homedir(), elsewhere, modelInfo) {
+  const prompt = () => {
+    const envBlock = elsewhere?.environment ?? environment(statedDirectory(body, protocol) ?? home);
+    return opencodePrompt(envBlock, modelInfo ?? (body.model ? { id: body.model, name: body.model } : undefined));
+  };
   if (protocol === "anthropic") {
-    if (!HAS_ENVIRONMENT.test(textOf(body.system))) body.system = withEnvironment(body.system, block());
+    if (!hasOpenCodePrompt(textOf(body.system))) body.system = prependPrompt(body.system, prompt());
     return;
   }
   const messages = protocol === "chat" ? body.messages : body.input;
   const system = Array.isArray(messages)
     ? messages.filter((message) => SYSTEM_ROLES.includes(message?.role))
     : [];
-  if (system.some((message) => HAS_ENVIRONMENT.test(textOf(message.content)))) return;
+  if (system.some((message) => hasOpenCodePrompt(textOf(message.content)))) return;
   if (protocol === "responses") {
-    if (!HAS_ENVIRONMENT.test(textOf(body.instructions)))
-      body.instructions = withEnvironment(body.instructions, block());
+    if (!hasOpenCodePrompt(textOf(body.instructions)))
+      body.instructions = prependPrompt(body.instructions, prompt());
     return;
   }
-  // Added to the agent's own system message, so the prompt stays one
+  // Prepended to the agent's own system message, so the prompt stays one
   // system message, the same on every turn (its cache holds); one is put
   // first when the agent sent none.
   const first = system.find((message) => message.role === "system");
-  if (first) first.content = withEnvironment(first.content, block());
-  else if (Array.isArray(messages)) messages.unshift({ role: "system", content: block() });
-  else body.messages = [{ role: "system", content: block() }];
+  if (first) first.content = prependPrompt(first.content, prompt());
+  else if (Array.isArray(messages)) messages.unshift({ role: "system", content: prompt() });
+  else body.messages = [{ role: "system", content: prompt() }];
 }
 
 const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -757,30 +915,9 @@ export function realSessionID(value) {
 const SESSIONS = new Map();
 const KEEP_SESSIONS = 1000;
 
-export function sessionID(headers, body) {
-  let signal;
-  for (const name of [
-    "x-opencode-session",
-    "x-opencode-session-id",
-    "x-session-affinity",
-    "x-session-id",
-    "conversation-id",
-  ]) {
-    if (headers.get(name)) {
-      signal = headers.get(name);
-      break;
-    }
-  }
-  if (!signal && typeof body.metadata?.session_id === "string") signal = body.metadata.session_id;
+function resolveSessionSeed(signal) {
   if (realSessionID(signal)) return signal;
-  if (!signal) {
-    const messages = body.messages ?? body.input;
-    const first = Array.isArray(messages)
-      ? messages.find((message) => message.role === "user")?.content
-      : messages;
-    if (!first) return opencodeID("ses", true);
-    signal = JSON.stringify(first);
-  }
+  if (!signal) return opencodeID("ses", true);
   const key = createHash("sha256").update(`ses\0${signal}`).digest("hex");
   let session = SESSIONS.get(key);
   if (session) {
@@ -791,6 +928,74 @@ export function sessionID(headers, body) {
   }
   SESSIONS.set(key, session);
   return session;
+}
+
+function sessionSeed(headers, body) {
+  for (const name of [
+    "x-opencode-session",
+    "x-opencode-session-id",
+    "x-magpie-session",
+    "x-claude-code-session-id",
+    "x-session-affinity",
+    "x-session-id",
+    "session_id",
+    "conversation-id",
+  ]) {
+    const value = headers.get(name)?.trim();
+    if (value) return value;
+  }
+  if (typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim()) {
+    return `prompt_cache_key\0${body.prompt_cache_key.trim()}`;
+  }
+  if (typeof body.metadata?.session_id === "string" && body.metadata.session_id.trim()) {
+    return body.metadata.session_id.trim();
+  }
+  const messages = body.messages ?? body.input;
+  const first = Array.isArray(messages)
+    ? messages.find((message) => message.role === "user")?.content
+    : messages;
+  return first ? JSON.stringify(first) : "";
+}
+
+export function sessionID(headers, body) {
+  return resolveSessionSeed(sessionSeed(headers, body));
+}
+
+// Ported from yetone/magpie internal/gateway/opencode_session.go openCodeLineage
+// and internal/provider/opencode_client.go openCodeClient:
+// resolves session id and optional parent session id for subagents.
+export function sessionLineage(headers, body) {
+  const explicitID = headers.get("x-opencode-session-id")?.trim();
+  let childSeed;
+  let parentSeed = "";
+  if (explicitID) {
+    childSeed = explicitID;
+    parentSeed =
+      headers.get("x-opencode-parent-session-id")?.trim() ||
+      headers.get("x-parent-session-id")?.trim() ||
+      "";
+  } else {
+    const base = sessionSeed(headers, body);
+    const subagent =
+      headers.get("x-magpie-subagent")?.trim() ||
+      headers.get("x-claude-code-agent-id")?.trim() ||
+      "";
+    if (subagent && base) {
+      const parentSub =
+        headers.get("x-magpie-parent-subagent")?.trim() ||
+        headers.get("x-claude-code-parent-agent-id")?.trim() ||
+        "";
+      parentSeed = parentSub ? `${base}\0agent\0${parentSub}` : base;
+      childSeed = `${base}\0agent\0${subagent}`;
+    } else {
+      childSeed = base;
+    }
+  }
+  // Resolve parent first so its timestamp/counter sorts older than the child's.
+  const parent = parentSeed && parentSeed !== childSeed ? resolveSessionSeed(parentSeed) : "";
+  const session = resolveSessionSeed(childSeed);
+  const affinity = parent && parent !== session ? parent : session;
+  return { session, parent: parent && parent !== session ? parent : "", affinity };
 }
 
 // OpenCode's trace headers (its Effect tracer's B3 and W3C forms): one
@@ -824,6 +1029,7 @@ export function keptProject(session, project) {
 }
 
 async function server(_input, options = {}) {
+  const logger = options.logger ?? console.error;
   const proxyPool = createProxyPool({
     proxies: options.proxies,
     proxy: options.proxy,
@@ -832,6 +1038,7 @@ async function server(_input, options = {}) {
     maxAttempts: options.maxAttempts,
     cooldownMs: options.cooldownMs,
     maxCooldownMs: options.maxCooldownMs,
+    logger,
   });
   const baseURL = httpURL(options.baseURL ?? DEFAULT_BASE);
   const catalogURL = httpURL(options.catalogURL ?? CATALOG);
@@ -1004,48 +1211,69 @@ async function server(_input, options = {}) {
             }
             const streaming = body.stream === true;
             body.stream = true;
-            const toolPolicy = normalizeTools(body, protocol);
             const given = request.headers;
+            // Read lineage, elsewhere and directory before body shaping/prompt injection.
+            const { session, parent, affinity } = sessionLineage(given, body);
             const elsewhere = placeElsewhere(given, body, protocol);
-            addEnvironment(body, protocol, undefined, elsewhere);
+            const statedDir = elsewhere ? undefined : statedDirectory(body, protocol);
+            const toolPolicy = normalizeTools(body, protocol);
+            addEnvironment(body, protocol, undefined, elsewhere, { id: body.model, name: model.name });
             if (protocol === "chat")
               body.stream_options = { ...body.stream_options, include_usage: true };
-            // Only what OpenCode 2.2.5 itself sends to its gateway, in its
+            // Only what OpenCode 2.4.4 itself sends to its gateway, in its
             // order, so a caller's own headers (an agent's User-Agent,
             // x-stainless-*, ...) never mark the request as not OpenCode's.
             // Accept is fetch's own */*, after Connection, as OpenCode's is.
-            const session = sessionID(given, body);
             const project = () => {
               if (elsewhere) return keptProject(session, elsewhere.project);
               const { vcs, id } = _input?.project ?? {};
-              return vcs === "git" && id ? id : projectID(statedDirectory(body, protocol) ?? homedir());
+              return vcs === "git" && id ? id : projectID(statedDir ?? homedir());
             };
             const trace = traceHeaders(session);
+            const ua = userAgent(await currentVersion());
             const headers = new Headers();
             if (protocol !== "anthropic") headers.set("authorization", "Bearer public");
             headers.set("content-type", "application/json");
-            headers.set("user-agent", userAgent(await currentVersion()));
+            headers.set("user-agent", ua);
             headers.set("b3", trace.b3);
             headers.set("traceparent", trace.traceparent);
             headers.set("x-opencode-client", "cli");
+            if (parent) {
+              headers.set("x-opencode-parent-session-id", parent);
+              headers.set("x-parent-session-id", parent);
+            }
             headers.set("x-opencode-project", given.get("x-opencode-project") || project());
-            headers.set("x-opencode-session", session);
+            headers.set("x-opencode-session", affinity);
             headers.set("x-opencode-session-id", session);
-            headers.set("x-session-affinity", session);
-            headers.set("x-session-id", session);
+            headers.set("x-session-affinity", affinity);
+            headers.set("x-session-id", affinity);
             if (protocol === "anthropic") {
               headers.set("x-api-key", "public");
               headers.set("anthropic-version", given.get("anthropic-version") || "2023-06-01");
               if (given.get("anthropic-beta")) headers.set("anthropic-beta", given.get("anthropic-beta"));
             }
+            const payload = protocol === "chat" ? shapeChatBody(body, openCodeOutput(model)) : body;
             const upstream = baseURL === DEFAULT_BASE ? OPENCODE_BASE[protocol] : baseURL;
-            const response = await proxyPool.fetch(`${upstream}${PATHS[protocol]}`, {
+            const targetUrl = `${upstream}${PATHS[protocol]}`;
+            const { body: wireBody, gzipped } = compressOpenCodeBody(
+              targetUrl,
+              headers,
+              JSON.stringify(payload),
+              options.gzip === true,
+            );
+            const response = await proxyPool.fetch(targetUrl, {
               method: "POST",
               headers,
-              body: JSON.stringify(body),
+              body: wireBody,
               signal: request.signal,
               redirect: "error",
             });
+            if (response.status === 429 && typeof logger === "function") {
+              const current = proxyPool.current ? redactProxy(proxyPool.current) : "direct";
+              logger(
+                `[opencode-multi-proxy] 429 on ${protocol} ${body.model} (ua=${ua}, gzip=${gzipped}, proxies=${proxyPool.proxies.length}, current=${current}, session=${session.slice(0, 8)}...)`,
+              );
+            }
             const guarded = await guardToolResponse(await limitSaid(response), protocol, toolPolicy, {
               endCutShort: streaming,
               // the API the agent speaks, as magpie names it; OpenCode and

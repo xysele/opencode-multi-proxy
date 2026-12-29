@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { test } from "bun:test";
-import { createProxyPool } from "./proxy.mjs";
+import { createProxyPool, redactProxy } from "./proxy.mjs";
 
 test("passes through directly when no proxies are configured", async () => {
   const calls = [];
@@ -169,3 +170,65 @@ test("real Bun HTTP proxy failover end-to-end", async () => {
     p2.stop();
   }
 });
+
+test("redactProxy masks credentials and logs never expose passwords", async () => {
+  assert.equal(redactProxy("http://alice:s3cr3t@1.2.3.4:8080/"), "http://***@1.2.3.4:8080");
+  assert.equal(redactProxy("http://1.2.3.4:8080/"), "http://1.2.3.4:8080");
+  const logs = [];
+  const pool = createProxyPool({
+    proxies: ["http://alice:supersecret@p1.invalid:8080", "http://bob:topsecret@p2.invalid:8080"],
+    logger: (msg) => logs.push(msg),
+    fetchImpl: async (_url, init) => {
+      if (init.proxy.includes("p1.invalid")) {
+        return new Response("limited", { status: 429, headers: { "retry-after-ms": "1500", "retry-after": "60" } });
+      }
+      return new Response("ok", { status: 200 });
+    },
+  });
+  const res = await pool.fetch("https://opencode.ai/inference/openai/v1/chat/completions");
+  assert.equal(res.status, 200);
+  assert.ok(logs.length >= 3, logs.join("\n"));
+  const joined = logs.join("\n");
+  assert.doesNotMatch(joined, /alice|bob|supersecret|topsecret/);
+  assert.match(joined, /http:\/\/\*\*\*@p1\.invalid:8080/);
+  assert.match(joined, /cooldown 1500ms/);
+  assert.match(joined, /failover succeeded via proxy #2\/2 \(http:\/\/\*\*\*@p2\.invalid:8080\)/);
+});
+
+test("real Bun HTTP proxy failover replays gzipped Uint8Array body cleanly", async () => {
+  let receivedGzip;
+  const p1 = Bun.serve({
+    port: 0,
+    fetch() {
+      return new Response("rate limited", { status: 429 });
+    },
+  });
+  const p2 = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const buf = Buffer.from(await req.arrayBuffer());
+      receivedGzip = gunzipSync(buf).toString("utf8");
+      return new Response("ok-gzip", { status: 200 });
+    },
+  });
+
+  try {
+    const pool = createProxyPool({
+      proxies: [`http://127.0.0.1:${p1.port}`, `http://127.0.0.1:${p2.port}`],
+      logger: null,
+    });
+    const raw = JSON.stringify({ model: "big-pickle", hello: "gzip-failover" });
+    const res = await pool.fetch("http://example.invalid/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-encoding": "gzip" },
+      body: gzipSync(Buffer.from(raw, "utf8")),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "ok-gzip");
+    assert.equal(receivedGzip, raw);
+  } finally {
+    p1.stop();
+    p2.stop();
+  }
+});
+
