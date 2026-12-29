@@ -96,30 +96,20 @@ function appendNotes(message, notes) {
 
 // checkChatMessage renames message's calls to the agent's tools and leaves
 // out the rest, answering the notes for those left out.
-function checkChatMessage(message, checkName, shell) {
+function checkChatMessage(message, checkName) {
   const result = { changed: false, notes: [] };
   if (!object(message)) return result;
   if (message.function_call != null) {
     const value = message.function_call;
     if (!object(value)) throw new GuardError("Invalid upstream function call");
-    const rawName = value.name;
-    const name = checkName(rawName);
+    const name = checkName(value.name);
     if (name == null) {
-      result.notes.push(droppedNote(rawName));
+      result.notes.push(droppedNote(value.name));
       delete message.function_call;
       result.changed = true;
-    } else {
-      if (rawName === "shell" && shell && typeof value.arguments === "string") {
-        const translated = shell.downstream(value.arguments);
-        if (translated !== value.arguments) {
-          value.arguments = translated;
-          result.changed = true;
-        }
-      }
-      if (name !== rawName) {
-        value.name = name;
-        result.changed = true;
-      }
+    } else if (name !== value.name) {
+      value.name = name;
+      result.changed = true;
     }
   }
   if (message.tool_calls != null) {
@@ -130,21 +120,13 @@ function checkChatMessage(message, checkName, shell) {
         throw new GuardError("Unsupported upstream tool call");
       }
       if (!object(call.function)) throw new GuardError("Invalid upstream function call");
-      const rawName = call.function.name;
-      const name = checkName(rawName);
+      const name = checkName(call.function.name);
       if (name == null) {
-        result.notes.push(droppedNote(rawName));
+        result.notes.push(droppedNote(call.function.name));
         result.changed = true;
         continue;
       }
-      if (rawName === "shell" && shell && typeof call.function.arguments === "string") {
-        const translated = shell.downstream(call.function.arguments);
-        if (translated !== call.function.arguments) {
-          call.function.arguments = translated;
-          result.changed = true;
-        }
-      }
-      if (name !== rawName) {
+      if (name !== call.function.name) {
         call.function.name = name;
         result.changed = true;
       }
@@ -187,13 +169,13 @@ function inPlaceOf(protocol, call, note) {
 // agent's tool, or (Responses, Messages) put in place of by a note. It
 // answers whether data changed, how many calls it kept and how many it
 // left out.
-function checkSnapshots(data, protocol, checkName, shell) {
+function checkSnapshots(data, protocol, checkName) {
   let changed = false;
   if (protocol === "chat") {
     for (const choice of list(data.choices)) {
       if (!object(choice)) throw new GuardError("Invalid upstream choice");
       const message = choice.message;
-      const checked = checkChatMessage(message, checkName, shell);
+      const checked = checkChatMessage(message, checkName);
       changed = checked.changed || changed;
       if (checked.notes.length) {
         appendNotes(message, checked.notes);
@@ -220,28 +202,15 @@ function checkSnapshots(data, protocol, checkName, shell) {
       throw new GuardError("Unsupported upstream tool call type");
     }
     if (isCall(protocol, value)) {
-      const rawName = value.name;
-      const name = checkName(rawName);
+      const name = checkName(value.name);
       if (name == null) {
-        if (!holder) throw new GuardError(droppedNote(rawName));
-        holder[key] = inPlaceOf(protocol, value, droppedNote(rawName));
+        if (!holder) throw new GuardError(droppedNote(value.name));
+        holder[key] = inPlaceOf(protocol, value, droppedNote(value.name));
         changed = true;
         left++;
         continue;
       }
-      if (rawName === "shell" && shell) {
-        if (protocol === "responses" && typeof value.arguments === "string") {
-          const translated = shell.downstream(value.arguments);
-          if (translated !== value.arguments) {
-            value.arguments = translated;
-            changed = true;
-          }
-        } else if (protocol === "anthropic" && object(value.input)) {
-          value.input = shell.downstreamObject(value.input);
-          changed = true;
-        }
-      }
-      if (name !== rawName) {
+      if (name !== value.name) {
         value.name = name;
         changed = true;
       }
@@ -298,7 +267,7 @@ function appendFunction(target, fragment) {
   }
 }
 
-function chatBuffer(checkName, shell) {
+function chatBuffer(checkName) {
   const pending = new Map();
   let bytes = 0;
   function charge(state, value) {
@@ -341,7 +310,7 @@ function chatBuffer(checkName, shell) {
       if (state.collided) delta.tool_calls.forEach((call, i) => (call.index = i));
     }
     if (state.legacy) delta.function_call = state.legacy;
-    const { notes } = checkChatMessage(delta, checkName, shell);
+    const { notes } = checkChatMessage(delta, checkName);
     if (notes.length) {
       delta.tool_calls?.forEach((call, i) => {
         call.index = i;
@@ -365,7 +334,7 @@ function chatBuffer(checkName, shell) {
       bytes = 0;
     },
     apply(data) {
-      let { changed } = checkSnapshots(data, "chat", checkName, shell);
+      let { changed } = checkSnapshots(data, "chat", checkName);
       const choices = list(data.choices);
       for (const choice of choices) {
         const delta = choice.delta;
@@ -464,10 +433,9 @@ function chatBuffer(checkName, shell) {
 // call left out is streamed as text in its place: its item or block starts
 // as text carrying the note, and its arguments are never sent. A message
 // whose every call was left out stops as a turn's end, not as tool use.
-function snapshotStream(protocol, checkName, shell) {
+function snapshotStream(protocol, checkName) {
   const left = new Map(); // output_index or content block index → true
   const leftIDs = new Set(); // Responses item ids left out
-  const shellArgs = new Map(); // index/item_id → buffered raw arguments for shell stand-in
   let kept = 0;
   let dropped = 0;
   return {
@@ -506,56 +474,9 @@ function snapshotStream(protocol, checkName, shell) {
         ) {
           return { changed: true, data: null };
         }
-        if (shell) {
-          if (
-            type === "response.output_item.added" &&
-            object(item) &&
-            item.type === "function_call" &&
-            item.name === "shell"
-          ) {
-            const key = data.output_index ?? item.id;
-            shellArgs.set(key, { text: "", id: item.id });
-          } else if (type === "response.function_call_arguments.delta") {
-            const key =
-              data.output_index != null && shellArgs.has(data.output_index)
-                ? data.output_index
-                : shellArgs.has(data.item_id)
-                  ? data.item_id
-                  : undefined;
-            if (key !== undefined) {
-              if (typeof data.delta === "string") shellArgs.get(key).text += data.delta;
-              return { changed: true, data: null };
-            }
-          } else if (type === "response.function_call_arguments.done") {
-            const key =
-              data.output_index != null && shellArgs.has(data.output_index)
-                ? data.output_index
-                : shellArgs.has(data.item_id)
-                  ? data.item_id
-                  : undefined;
-            if (key !== undefined) {
-              const entry = shellArgs.get(key);
-              shellArgs.delete(key);
-              const raw = typeof data.arguments === "string" ? data.arguments : entry.text;
-              const translated = shell.downstream(raw);
-              const deltaEvent = {
-                type: "response.function_call_arguments.delta",
-                ...(data.item_id != null ? { item_id: data.item_id } : {}),
-                ...(data.output_index != null ? { output_index: data.output_index } : {}),
-                delta: translated,
-              };
-              return {
-                changed: true,
-                before: [deltaEvent],
-                data: { ...data, arguments: translated },
-              };
-            }
-          }
-        }
       } else {
         if (type === "message_start") {
           left.clear();
-          shellArgs.clear();
           kept = 0;
           dropped = 0;
         }
@@ -582,41 +503,6 @@ function snapshotStream(protocol, checkName, shell) {
         }
         if (type === "content_block_delta" && left.has(data.index))
           return { changed: true, data: null };
-        if (shell) {
-          if (
-            type === "content_block_start" &&
-            object(block) &&
-            isCall(protocol, block) &&
-            block.name === "shell"
-          ) {
-            shellArgs.set(data.index, "");
-          } else if (
-            type === "content_block_delta" &&
-            shellArgs.has(data.index) &&
-            data.delta?.type === "input_json_delta"
-          ) {
-            if (typeof data.delta.partial_json === "string")
-              shellArgs.set(data.index, shellArgs.get(data.index) + data.delta.partial_json);
-            return { changed: true, data: null };
-          } else if (type === "content_block_stop" && shellArgs.has(data.index)) {
-            const raw = shellArgs.get(data.index);
-            shellArgs.delete(data.index);
-            const translated = shell.downstream(raw);
-            return {
-              changed: true,
-              before: translated
-                ? [
-                    {
-                      type: "content_block_delta",
-                      index: data.index,
-                      delta: { type: "input_json_delta", partial_json: translated },
-                    },
-                  ]
-                : [],
-              data,
-            };
-          }
-        }
         if (
           type === "message_delta" &&
           object(data.delta) &&
@@ -628,7 +514,7 @@ function snapshotStream(protocol, checkName, shell) {
           return { changed: true, data };
         }
       }
-      const checked = checkSnapshots(data, protocol, checkName, shell);
+      const checked = checkSnapshots(data, protocol, checkName);
       kept += checked.kept;
       dropped += checked.left;
       return { changed: checked.changed, data };
@@ -844,7 +730,7 @@ function chatTrack(noted) {
   };
 }
 
-function guardedStream(response, protocol, checkName, endCutShort, noted, shell) {
+function guardedStream(response, protocol, checkName, endCutShort, noted) {
   const source = response.body?.getReader();
   // What came before a stream cut short, for its error to say (#91).
   let bytes = 0;
@@ -859,9 +745,9 @@ function guardedStream(response, protocol, checkName, endCutShort, noted, shell)
     releaseLock: () => source.releaseLock(),
     cancel: (reason) => source.cancel(reason),
   };
-  const chat = protocol === "chat" ? chatBuffer(checkName, shell) : null;
+  const chat = protocol === "chat" ? chatBuffer(checkName) : null;
   const track = chat && endCutShort ? chatTrack(noted) : null;
-  const snapshots = chat ? null : snapshotStream(protocol, checkName, shell);
+  const snapshots = chat ? null : snapshotStream(protocol, checkName);
   let frames = reader ? framesFrom(reader) : null;
   let completed = false;
   let stopped = false;
@@ -953,7 +839,7 @@ function guardedStream(response, protocol, checkName, endCutShort, noted, shell)
               return;
             }
             const checked = chat ? chat.apply(data) : snapshots.apply(data, type);
-            const { changed, data: result, before = [], extra = [] } = checked;
+            const { changed, data: result, extra = [] } = checked;
             if (result) track?.see(result);
             if (
               (protocol === "responses" &&
@@ -961,11 +847,10 @@ function guardedStream(response, protocol, checkName, endCutShort, noted, shell)
               (protocol === "anthropic" && type === "message_stop")
             )
               completed = true;
-            if (result || before.length || extra.length) {
-              const prefix = before.map((value) => encodeEvent(value, value.type)).join("");
+            if (result || extra.length) {
               const own = !result ? "" : changed ? rewrite(frame, result) : frame.raw;
               const added = extra.map((value) => encodeEvent(value, value.type)).join("");
-              controller.enqueue(encoder.encode(prefix + own + added));
+              controller.enqueue(encoder.encode(own + added));
               return;
             }
           }
@@ -1014,26 +899,22 @@ export async function guardToolResponse(response, protocol, policy, options = {}
   if (!["chat", "responses", "anthropic"].includes(protocol))
     throw new TypeError(`Unsupported protocol: ${protocol}`);
   const checkName = nameGuard(policy);
-  const shell = policy?.shell ?? null;
   const headers = headersFor(response);
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   if (contentType === "text/event-stream") {
     const noted = options.cutShortNote !== false;
-    return new Response(
-      guardedStream(response, protocol, checkName, options.endCutShort === true, noted, shell),
-      {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      },
-    );
+    return new Response(guardedStream(response, protocol, checkName, options.endCutShort === true, noted), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   }
   const text = await response.text();
   let value;
   let status = response.status;
   try {
     value = parseJSON(text);
-    checkSnapshots(value, protocol, checkName, shell);
+    checkSnapshots(value, protocol, checkName);
   } catch (error) {
     if (!(error instanceof GuardError)) throw error;
     status = 502;

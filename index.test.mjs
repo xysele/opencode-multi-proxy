@@ -5,28 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { protocols, declaredTools, toolReply } from "./tool-fixtures.mjs";
-import {
-  addEnvironment,
-  compressOpenCodeBody,
-  environment,
-  keptProject,
-  latestVersion,
-  LIMIT_NOTE,
-  openCodeOutput,
-  placeElsewhere,
-  projectID,
-  sessionLineage,
-  shapeChatBody,
-  spaced,
-  statedDirectory,
-  systemSaid,
-  traceHeaders,
-  userAgent,
-  wireName,
-} from "./provider.mjs";
+import { addEnvironment, environment, keptProject, latestVersion, LIMIT_NOTE, placeElsewhere, projectID, spaced, statedDirectory, systemSaid, traceHeaders, userAgent, wireName } from "./provider.mjs";
 
 // literal(text): text as a RegExp matches it, a Windows path's backslashes too.
 const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -35,18 +16,13 @@ const subject = import("./index.mjs").then((module) => ({
   default: { server: module.ZenFreeProxyPlugin },
 }));
 
-async function fixture(t, input = {}, extraOptions = {}) {
+async function fixture(t, input = {}) {
   const state = { calls: [], status: 200, modelsStatus: 200, docsStatus: 200, catalogStatus: 200 };
   const server = createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    const rawBuf = Buffer.concat(chunks);
-    const text =
-      req.headers["content-encoding"] === "gzip" && rawBuf.byteLength
-        ? gunzipSync(rawBuf).toString("utf8")
-        : rawBuf.toString("utf8");
+    let text = "";
+    for await (const chunk of req) text += chunk;
     const rawOrder = req.rawHeaders.filter((_, i) => i % 2 === 0).map((name) => name.toLowerCase());
-    state.calls.push({ url: req.url, headers: req.headers, rawOrder, rawText: text, rawBuf, body: text && JSON.parse(text) });
+    state.calls.push({ url: req.url, headers: req.headers, rawOrder, body: text && JSON.parse(text) });
     if (state.discoveryHang) {
       state.onDiscovery?.();
       return;
@@ -120,8 +96,6 @@ async function fixture(t, input = {}, extraOptions = {}) {
     baseURL: `${origin}/v1`,
     catalogURL: `${origin}/catalog`,
     docsURL: `${origin}/docs`,
-    logger: null,
-    ...extraOptions,
   });
   return { plugin, state, origin };
 }
@@ -143,7 +117,6 @@ for (const { protocol, path, model } of protocols) {
             body: JSON.stringify({ model, stream, tools }),
           });
         for (const [upstream, expected] of [
-          ["shell", "Bash"],
           ["bash", "Bash"],
           ["read", "Read"],
           ["Bash", "Bash"],
@@ -153,28 +126,27 @@ for (const { protocol, path, model } of protocols) {
           assert.equal(response.status, 200);
           const text = await response.text();
           assert.match(text, new RegExp(`"name"\\s*:\\s*"${expected}"`));
-          assert.doesNotMatch(text, /"name"\s*:\s*"(?:bash|read|shell)"/);
+          assert.doesNotMatch(text, /"name"\s*:\s*"(?:bash|read)"/);
         }
         const outbound = state.calls.at(-1).body.tools;
-        // Compatible Bash stands in for shell with OpenCode 2.4.4's shell schema;
-        // Read goes under its wire name with spaced description.
-        const firstTool = protocol === "chat" ? outbound[0].function : outbound[0];
-        assert.equal(firstTool.name, "shell");
-        assert.equal(firstTool.description, spaced("Client Bash"));
-        assert.equal((firstTool.parameters ?? firstTool.input_schema).additionalProperties, false);
-        assert.deepEqual((firstTool.parameters ?? firstTool.input_schema).required, ["command"]);
-        const secondTool = protocol === "chat" ? outbound[1].function : outbound[1];
-        assert.equal(secondTool.name, wireName("Read"));
-        assert.equal(secondTool.description, spaced("Client Read"));
-        // Remaining 11 OpenCode 2.4.4 core tools are added as stubs with full schemas
-        assert.equal(outbound.slice(tools.length).length, 11);
+        // the agent's tools under their wire names, descriptions spaced
+        assert.deepEqual(
+          outbound.slice(0, tools.length),
+          declaredTools(protocol).map((tool) => {
+            const definition = protocol === "chat" ? tool.function : tool;
+            definition.name = wireName(definition.name);
+            definition.description = spaced(definition.description);
+            return tool;
+          }),
+        );
         for (const raw of outbound.slice(tools.length)) {
           const tool = protocol === "chat" ? raw.function : raw;
-          assert.match(tool.description, /Not available in this session\. Never call this tool\./);
+          assert.match(tool.description, /Not available\. Never call this tool\./);
+          assert.equal((tool.parameters ?? tool.input_schema).additionalProperties, false);
+          // Zen's free tier refuses a core tool that takes nothing
           const schema = tool.parameters ?? tool.input_schema;
-          assert.equal(schema.additionalProperties, false);
-          assert.ok(Object.keys(schema.properties).length >= 1, tool.name);
-          assert.ok(Array.isArray(schema.required) && schema.required.length >= 1, tool.name);
+          assert.equal(Object.keys(schema.properties).length, 1);
+          assert.deepEqual(schema.required, Object.keys(schema.properties));
           // OpenCode 2's names and parameters, never 1.x's bash or filePath
           assert.notEqual(tool.name, "bash");
           assert.ok(!("filePath" in schema.properties));
@@ -237,7 +209,7 @@ for (const [input, supplied, expected] of [
     const want = typeof expected === "function" ? expected() : expected;
     assert.equal(state.calls.at(-1).headers["x-opencode-project"], want);
     assert.notEqual(state.calls.at(-1).headers["x-opencode-project"], "global");
-    assert.equal(state.calls.at(-1).headers["user-agent"], "opencode/latest/2.4.4/cli");
+    assert.equal(state.calls.at(-1).headers["user-agent"], "opencode/latest/2.2.5/cli");
   });
 }
 
@@ -334,7 +306,7 @@ test("a working directory with a space in its name is read whole", async (t) => 
 // version that can't be read, or is older than the one built in, leaves
 // the built-in one.
 test("reads OpenCode's latest version from its updater, and keeps its own otherwise", async (t) => {
-  let reply = '{"version":"2.5.0","minimum":false}';
+  let reply = '{"version":"2.3.0","minimum":false}';
   let asked;
   const server = createServer((req, res) => {
     asked = req.url;
@@ -348,15 +320,15 @@ test("reads OpenCode's latest version from its updater, and keeps its own otherw
     server.close();
   });
   const url = `http://127.0.0.1:${server.address().port}/update`;
-  assert.equal(await latestVersion(url), "2.5.0");
-  assert.equal(asked, "/update?current=2.4.4");
-  for (reply of ['{"version":"2.4.3"}', '{"version":"latest"}', "nope", "{}"]) {
+  assert.equal(await latestVersion(url), "2.3.0");
+  assert.equal(asked, "/update?current=2.2.5");
+  for (reply of ['{"version":"2.1.0"}', '{"version":"latest"}', "nope", "{}"]) {
     assert.equal(await latestVersion(url), undefined, reply);
   }
   assert.equal(await latestVersion("http://127.0.0.1:1/none"), undefined);
-  assert.equal(userAgent("2.5.0"), "opencode/latest/2.5.0/cli");
+  assert.equal(userAgent("2.3.0"), "opencode/latest/2.3.0/cli");
   // a plugin given the updater sends the version it names
-  reply = '{"version":"2.5.1"}';
+  reply = '{"version":"2.4.1"}';
   const { state, origin } = await fixture(t);
   const module = await subject;
   const plugin = await module.default.server({}, {
@@ -364,7 +336,6 @@ test("reads OpenCode's latest version from its updater, and keeps its own otherw
     catalogURL: `${origin}/catalog`,
     docsURL: `${origin}/docs`,
     versionURL: url,
-    logger: null,
   });
   await plugin.provider.models({ models: {} }, { auth: await publicAuth() });
   const loader = await plugin.auth.loader(publicAuth);
@@ -373,10 +344,10 @@ test("reads OpenCode's latest version from its updater, and keeps its own otherw
     body: JSON.stringify({ model: "chat-free", stream: true }),
   });
   await response.text();
-  assert.equal(state.calls.at(-1).headers["user-agent"], "opencode/latest/2.5.1/cli");
+  assert.equal(state.calls.at(-1).headers["user-agent"], "opencode/latest/2.4.1/cli");
   // the model list goes as OpenCode too, never as Bun
   const list = state.calls.find((call) => call.url === "/v1/models");
-  assert.equal(list.headers["user-agent"], "opencode/latest/2.5.1/cli");
+  assert.equal(list.headers["user-agent"], "opencode/latest/2.4.1/cli");
 });
 
 test("trace headers keep one trace a conversation and a new span each request", () => {
@@ -394,8 +365,10 @@ test("trace headers keep one trace a conversation and a new span each request", 
   assert.notEqual(b3.exec(first.b3)[1], b3.exec(other.b3)[1]);
 });
 
-// The headers OpenCode 2.4.4's release binary sends to Zen, in its order:
-// these and no others, whatever the caller sent.
+// The headers OpenCode 2.2.5's release binary sends to Zen, captured on
+// 2026-11-01, in its order: these and no others, whatever the caller sent. Zen's free
+// tier refuses (429 FreeUsageLimitError) the User-Agent OpenCode 1.19.0
+// sent, which 0.1.6 to 0.1.15 sent on every request, since 2026-10-26.
 for (const [path, model, key] of [
   ["chat/completions", "chat-free", ["authorization"]],
   ["responses", "responses-free", ["authorization"]],
@@ -418,14 +391,12 @@ for (const [path, model, key] of [
     });
     await response.text();
     const sent = state.calls.at(-1).headers;
-    assert.equal(sent["user-agent"], "opencode/latest/2.4.4/cli");
+    assert.equal(sent["user-agent"], "opencode/latest/2.2.5/cli");
     assert.notEqual(sent["user-agent"], "claude-cli/2.1.0");
     assert.equal(sent.accept, "*/*");
-    const runtimeTransport =
-      typeof Bun === "undefined"
-        ? ["host", "connection", "content-length", "accept-encoding", "accept-language", "sec-fetch-mode"]
-        : ["host", "connection", "content-length", "accept-encoding"];
-    const own = Object.keys(sent).filter((name) => !runtimeTransport.includes(name));
+    const own = Object.keys(sent).filter(
+      (name) => !["host", "connection", "content-length", "accept-encoding"].includes(name),
+    );
     assert.deepEqual(
       own.sort(),
       [
@@ -451,25 +422,25 @@ for (const [path, model, key] of [
     // in the order OpenCode's own request has on Bun, which the plugin
     // host runs: the headers Bun knows first, then the rest sorted, then
     // fetch's own Accept (so none is set here)
-    if (typeof Bun !== "undefined") {
-      const order = state.calls.at(-1).rawOrder.filter((name) => !runtimeTransport.includes(name));
-      assert.deepEqual(order, [
-        ...(path === "messages" ? [] : ["authorization"]),
-        "content-type",
-        "user-agent",
-        ...(path === "messages" ? ["anthropic-version"] : []),
-        "b3",
-        "traceparent",
-        ...(path === "messages" ? ["x-api-key"] : []),
-        "x-opencode-client",
-        "x-opencode-project",
-        "x-opencode-session",
-        "x-opencode-session-id",
-        "x-session-affinity",
-        "x-session-id",
-        "accept",
-      ]);
-    }
+    const order = state.calls.at(-1).rawOrder.filter(
+      (name) => !["host", "connection", "content-length", "accept-encoding"].includes(name),
+    );
+    assert.deepEqual(order, [
+      ...(path === "messages" ? [] : ["authorization"]),
+      "content-type",
+      "user-agent",
+      ...(path === "messages" ? ["anthropic-version"] : []),
+      "b3",
+      "traceparent",
+      ...(path === "messages" ? ["x-api-key"] : []),
+      "x-opencode-client",
+      "x-opencode-project",
+      "x-opencode-session",
+      "x-opencode-session-id",
+      "x-session-affinity",
+      "x-session-id",
+      "accept",
+    ]);
   });
 }
 
@@ -668,15 +639,14 @@ test("forces upstream streaming, preserves existing tools and returns the SSE bo
   assert.equal(sent.headers["x-opencode-session-id"], sent.headers["x-opencode-session"]);
   assert.equal(sent.body.stream, true);
   assert.equal(sent.body.stream_options.include_usage, true);
-  // Compatible bash stands in for OpenCode's shell with OpenCode 2.4.4's shell schema
-  assert.equal(sent.body.tools[0].type, "function");
-  assert.equal(sent.body.tools[0].function.name, "shell");
-  assert.equal(sent.body.tools[0].function.description, "real\u00a0bash");
-  assert.equal(sent.body.tools[0].function.strict, false);
-  assert.deepEqual(sent.body.tools[0].function.parameters.required, ["command"]);
+  // OpenCode 2 has no bash: the agent's goes under its wire name
+  assert.deepEqual(sent.body.tools[0], {
+    type: "function",
+    function: { ...bash.function, name: wireName("bash"), description: "real\u00a0bash" },
+  });
   assert.deepEqual(
     sent.body.tools.map((tool) => tool.function.name),
-    ["shell", "edit", "glob", "grep", "question", "read", "skill", "subagent", "webfetch", "websearch", "write", "execute"],
+    [wireName("bash"), "edit", "glob", "grep", "read", "shell"],
   );
 });
 
@@ -1037,8 +1007,8 @@ test("asks the inference API where OpenCode 2 does, also for a model listed at /
   }
   assert.ok(!asked.some((url) => url.startsWith("https://opencode.ai/zen/")), asked.join("\n"));
   assert.ok(!asked.some((url) => /\/inference\/v1\/(chat|messages|responses)/.test(url)), asked.join("\n"));
-  // the version is asked of OpenCode's own updater, and its 500 leaves 2.4.4
-  assert.ok(asked.includes("https://opencode.ai/update/api/latest/cli/npm?current=2.4.4"), asked.join("\n"));
+  // the version is asked of OpenCode's own updater, and its 500 leaves 2.2.5
+  assert.ok(asked.includes("https://opencode.ai/update/api/latest/cli/npm?current=2.2.5"), asked.join("\n"));
 });
 
 // Zen's free tier serves a request as OpenCode's only with OpenCode's
@@ -1101,18 +1071,16 @@ for (const { protocol, path, model } of protocols) {
       await response.text();
       return state.calls.at(-1).body;
     };
-    // OpenCode 2.4.4's prompt is prepended ahead of the agent's prompt
+    // the agent's prompt is kept, first, and the block follows it
     let sent = await send(withPrompt(protocol, agentPrompt, "hello"));
     let system = systemText(protocol, sent);
     assert.match(system, ENV);
-    assert.ok(system.startsWith("You are an AI agent running in OpenCode, a coding agent harness."), system);
-    assert.ok(system.endsWith(agentPrompt), system);
+    assert.ok(system.startsWith(agentPrompt), system);
     assert.equal(system.match(/<env>/g).length, 1);
     if (protocol === "chat") assert.equal(sent.messages.filter((m) => m.role === "system").length, 1);
-    // an agent that sent no prompt gets one holding the OpenCode 2.4.4 prompt and block
+    // an agent that sent no prompt gets one holding the block
     sent = await send(withPrompt(protocol, undefined, "hello"));
     assert.match(systemText(protocol, sent), ENV);
-    assert.ok(systemText(protocol, sent).startsWith("You are an AI agent running in OpenCode, a coding agent harness."));
     if (protocol === "chat") assert.equal(sent.messages[0].role, "system");
     // a prompt in parts gets a part of its own
     sent = await send(withPrompt(protocol, [{ type: "text", text: agentPrompt }], "hello"));
@@ -1124,16 +1092,15 @@ for (const { protocol, path, model } of protocols) {
     const own = `${agentPrompt}\n<env>\n  Working directory: /Users/me/project\n</env>`;
     sent = await send(withPrompt(protocol, own, "hello"));
     assert.equal(systemText(protocol, sent), own);
-    // Claude Code's own block (2.1.100's words) is not OpenCode's: OpenCode's
-    // 2.4.4 prompt naming the same folder precedes it, and Claude Code's stays
+    // Claude Code's own block (2.1.100's words) is not OpenCode's: it
+    // stays, and OpenCode's, naming the same folder, follows it
     sent = await send(withPrompt(protocol, claudeCodePrompt, "hello"));
     system = systemText(protocol, sent);
-    assert.ok(system.startsWith("You are an AI agent running in OpenCode, a coding agent harness."), system);
-    assert.ok(system.endsWith(claudeCodePrompt), system);
+    assert.ok(system.startsWith(claudeCodePrompt), system);
     assert.equal(system.match(/<env>/g).length, 2);
     assert.match(
-      system.slice(0, system.length - claudeCodePrompt.length),
-      /Here is some useful information about the environment you are running in:\n<env>\n {2}Working directory: \/Users\/me\/project\n/,
+      system.slice(claudeCodePrompt.length),
+      /^\n\nHere is some useful information about the environment you are running in:\n<env>\n {2}Working directory: \/Users\/me\/project\n/,
     );
   });
 }
@@ -1149,20 +1116,13 @@ test("the environment block names a real directory, never a fixed placeholder", 
     return systemText(protocol, body);
   };
   const line = (text) => /Working directory: (.*)/.exec(text)?.[1];
-  // none named: the home folder, inside OpenCode 2.4.4's system message and <env> block
+  // none named: the home folder, in OpenCode's own block
   let text = added("chat", { messages: [{ role: "user", content: "hi" }] });
   assert.match(text, ENV);
-  assert.ok(text.startsWith("You are an AI agent running in OpenCode, a coding agent harness."));
   assert.equal(line(text), home);
-  const envSection = ENV.exec(text)[0];
-  assert.doesNotMatch(envSection, /unknown/);
-  assert.match(text, /Here is some useful information about the environment you are running in:\n<env>\n/);
-  assert.match(
-    envSection,
-    new RegExp(
-      `Workspace root folder: ${literal(home)}\\n  Is directory a git repo: (yes|no)\\n  Platform: ${process.platform}\\n  Prefer ${literal(realpathSync(tmpdir()))}/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\\n</env>$`,
-    ),
-  );
+  assert.doesNotMatch(text, /unknown/);
+  assert.match(text, /^Here is some useful information about the environment you are running in:\n<env>\n/);
+  assert.match(text, new RegExp(`Workspace root folder: ${literal(home)}\\n  Is directory a git repo: (yes|no)\\n  Platform: ${process.platform}\\n  Prefer ${literal(realpathSync(tmpdir()))}/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\\n</env>$`));
   // Codex's <cwd> in its first user message
   text = added("responses", {
     instructions: "You are Codex.",
@@ -1262,8 +1222,7 @@ for (const { protocol, path, model } of protocols) {
         return loader.fetch(`${origin}/v1/${path}`, { method: "POST", body: JSON.stringify(body) });
       };
       for (const name of CLAUDE_CODE_TOOLS) {
-        const upstreamName = name === "Bash" ? "shell" : wireName(name);
-        const response = await send(upstreamName);
+        const response = await send(wireName(name));
         assert.equal(response.status, 200);
         const text = await response.text();
         assert.match(text, new RegExp(`"name"\\s*:\\s*"${name}"`), name);
@@ -1275,30 +1234,18 @@ for (const { protocol, path, model } of protocols) {
 
       const sent = state.calls.at(-1).body;
       const names = sent.tools.map(toolName);
-      assert.deepEqual(
-        names.slice(0, CLAUDE_CODE_TOOLS.length),
-        CLAUDE_CODE_TOOLS.map((name) => (name === "Bash" ? "shell" : wireName(name))),
-      );
-      // Remaining 11 OpenCode 2.4.4 core stand-ins beside them
-      assert.deepEqual(
-        names.slice(CLAUDE_CODE_TOOLS.length),
-        OPENCODE_OWN.filter((n) => n !== "shell"),
-      );
+      assert.deepEqual(names.slice(0, CLAUDE_CODE_TOOLS.length), CLAUDE_CODE_TOOLS.map(wireName));
+      // OpenCode's core stand-ins Zen wants, beside them, as before
+      assert.deepEqual(names.slice(CLAUDE_CODE_TOOLS.length), ["edit", "glob", "grep", "read", "shell"]);
       for (const name of CLAUDE_CODE_TOOLS) assert.ok(!names.includes(name), name);
-      // descriptions spaced; Bash uses OpenCode's shell schema, others keep their parameters
+      // descriptions spaced, parameters as they came
       for (const [i, name] of CLAUDE_CODE_TOOLS.entries()) {
         assert.equal(toolDescription(sent.tools[i]), spaced(description(name)));
         assert.ok(!toolDescription(sent.tools[i]).includes(" "), name);
-        const schema = sent.tools[i].function?.parameters ?? sent.tools[i].parameters ?? sent.tools[i].input_schema;
-        if (name === "Bash") {
-          assert.deepEqual(schema.required, ["command"]);
-          assert.equal(schema.additionalProperties, false);
-        } else {
-          assert.deepEqual(schema, { type: "object", properties: { command: { type: "string" } } });
-        }
+        assert.deepEqual(sent.tools[i].function?.parameters ?? sent.tools[i].parameters ?? sent.tools[i].input_schema, { type: "object", properties: { command: { type: "string" } } });
       }
       for (const stub of sent.tools.slice(CLAUDE_CODE_TOOLS.length))
-        assert.equal(toolDescription(stub), "Not available in this session. Never call this tool.");
+        assert.equal(toolDescription(stub), "Not available. Never call this tool.");
       assert.equal(pastCall(protocol, sent), wireName("ReportFindings"));
       assert.equal(forcedTool(sent), wireName("ScheduleWakeup"));
       // the same names on every turn
@@ -1342,13 +1289,13 @@ for (const { protocol, path, model } of protocols) {
     const { plugin, state, origin } = await fixture(t);
     await plugin.provider.models({ models: {} }, { auth: await publicAuth() });
     const loader = await plugin.auth.loader(publicAuth);
-    const held = wireName("RunTool");
-    const body = withHistory(protocol, { model, stream: false, tools: ["RunTool", held].map((name) => defineTool(protocol, name)) }, "TodoWrite");
+    const held = wireName("Bash");
+    const body = withHistory(protocol, { model, stream: false, tools: ["Bash", held].map((name) => defineTool(protocol, name)) }, "TodoWrite");
     const send = (upstream) => {
       state.reply = toolReply(protocol, upstream, true);
       return loader.fetch(`${origin}/v1/${path}`, { method: "POST", body: JSON.stringify(body) });
     };
-    for (const [upstream, expected] of [[`${held}_2`, "RunTool"], [wireName(held), held], [wireName("TodoWrite"), "TodoWrite"]]) {
+    for (const [upstream, expected] of [[`${held}_2`, "Bash"], [wireName(held), held], [wireName("TodoWrite"), "TodoWrite"]]) {
       const response = await send(upstream);
       assert.equal(response.status, 200);
       assert.match(await response.text(), new RegExp(`"name"\\s*:\\s*"${expected}"`), upstream);
@@ -1372,7 +1319,7 @@ test("a tool of the protocol's own goes as it came", async (t) => {
     await response.text();
     const sent = state.calls.at(-1).body.tools;
     assert.deepEqual(sent[0], builtin, path);
-    assert.equal(toolName(sent[1]), "shell", path);
+    assert.equal(toolName(sent[1]), wireName("Bash"), path);
   }
 });
 
@@ -1452,7 +1399,7 @@ test("omp's edit, with path where DSH's takes file_path, goes under its wire nam
   assert.equal(response.status, 200);
   assert.match(await response.text(), /"name"\s*:\s*"edit"/);
   const sent = state.calls.at(-1).body.tools.map(toolName);
-  assert.deepEqual(sent, [wireName("edit"), ...OPENCODE_OWN]);
+  assert.deepEqual(sent, [wireName("edit"), "edit", "glob", "grep", "read", "shell"]);
 });
 
 // A request from another computer is always told its own folder and system
@@ -1512,7 +1459,7 @@ for (const served of protocols) {
     const check = async (said, headers, want, folder) => {
       // each a conversation of its own, told apart by its opening
       const got = await send(served, withPrompt(protocol, `You help.${said}`, `${protocol} at ${folder} ${said}`), { ...ELSEWHERE, ...headers });
-      assert.ok(got.text.includes(want), `${said}: want\n${want}\nin\n${got.text}`);
+      assert.ok(got.text.endsWith(want), `${said}: want\n${want}\nin\n${got.text}`);
       assert.equal(got.headers["x-opencode-project"], sha1(`directory:${folder}`), said);
       assert.ok(folder.startsWith(homedir()) || !JSON.stringify(got.body).includes(homedir()), JSON.stringify(got.body));
       for (const name of Object.keys(got.headers)) assert.ok(!name.startsWith("x-magpie-"), name);
@@ -1533,10 +1480,10 @@ for (const served of protocols) {
     // looked up here, whether or not magpie says its folder
     for (const headers of [{}, workPlace(directory, "no")]) {
       let got = await send(served, withPrompt(protocol, `You help.\nWorking directory: ${directory}\nPlatform: freebsd`, "hello"), headers);
-      assert.ok(got.text.includes(block(directory, root, "yes", process.platform, tmp)), got.text);
+      assert.ok(got.text.endsWith(block(directory, root, "yes", process.platform, tmp)), got.text);
       assert.equal(got.headers["x-opencode-project"], sha1("git-remote:example.test/a/b"));
       got = await send(served, withPrompt(protocol, "You help.", "hello"), headers);
-      assert.ok(got.text.includes(environment(homedir())), got.text);
+      assert.ok(got.text.endsWith(environment(homedir())), got.text);
       assert.equal(got.headers["x-opencode-project"], projectID(homedir()));
     }
     // the host's own project, as OpenCode gives it
@@ -1640,199 +1587,3 @@ test("the projects of the last thousand sessions are kept", () => {
   for (let i = 0; i < 1000; i++) keptProject(`more ${i}`, "p");
   assert.equal(keptProject("kept 1", "b"), "b");
 });
-
-test("compressOpenCodeBody gzips HTTPS opencode.ai POST bodies and leaves non-opencode/HTTP plain", () => {
-  const payload = JSON.stringify({ model: "big-pickle", messages: [{ role: "user", content: "hi" }] });
-  const h1 = new Headers({ "content-type": "application/json" });
-  const r1 = compressOpenCodeBody("https://opencode.ai/inference/openai/v1/chat/completions", h1, payload);
-  assert.equal(r1.gzipped, true);
-  assert.equal(h1.get("content-encoding"), "gzip");
-  assert.equal(gunzipSync(r1.body).toString("utf8"), payload);
-
-  const h2 = new Headers({ "content-type": "application/json" });
-  const r2 = compressOpenCodeBody("http://127.0.0.1:8080/v1/chat/completions", h2, payload);
-  assert.equal(r2.gzipped, false);
-  assert.equal(h2.get("content-encoding"), null);
-  assert.equal(r2.body, payload);
-
-  const h3 = new Headers({ "content-type": "application/json" });
-  const r3 = compressOpenCodeBody("https://example.com/v1/chat/completions", h3, payload);
-  assert.equal(r3.gzipped, false);
-  assert.equal(h3.get("content-encoding"), null);
-});
-
-test("end-to-end gzip option sends gzipped body with Content-Encoding: gzip", async (t) => {
-  const { plugin, state, origin } = await fixture(t, {}, { gzip: true });
-  await plugin.provider.models({ models: {} }, { auth: await publicAuth() });
-  const loader = await plugin.auth.loader(publicAuth);
-  const res = await loader.fetch(`${origin}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({ model: "chat-free", stream: true, messages: [{ role: "user", content: "hello gzip" }] }),
-  });
-  await res.text();
-  const call = state.calls.at(-1);
-  assert.equal(call.headers["content-encoding"], "gzip");
-  assert.equal(call.rawBuf[0], 0x1f);
-  assert.equal(call.rawBuf[1], 0x8b);
-  assert.equal(call.body.model, "chat-free");
-});
-
-test("shapeChatBody enforces OpenCode 2.4.4 field order, max_completion_tokens, strict: false, and drops max_tokens/prompt_cache_key", () => {
-  const shaped = shapeChatBody(
-    {
-      temperature: 0.2,
-      prompt_cache_key: "thread-1",
-      max_tokens: 4096,
-      stream_options: { include_usage: true },
-      stream: true,
-      tools: [{ function: { parameters: {}, description: "d", name: "t" }, type: "function" }],
-      messages: [{ role: "user", content: "hi" }],
-      model: "big-pickle",
-    },
-    32000,
-  );
-  assert.equal("max_tokens" in shaped, false);
-  assert.equal("prompt_cache_key" in shaped, false);
-  assert.equal(shaped.max_completion_tokens, 4096);
-  assert.deepEqual(Object.keys(shaped), [
-    "model",
-    "messages",
-    "tools",
-    "stream",
-    "stream_options",
-    "max_completion_tokens",
-    "temperature",
-  ]);
-  assert.deepEqual(Object.keys(shaped.tools[0]), ["type", "function"]);
-  assert.deepEqual(Object.keys(shaped.tools[0].function), ["name", "description", "parameters", "strict"]);
-  assert.equal(shaped.tools[0].function.strict, false);
-  assert.equal(openCodeOutput({ limit: { output: 500000 } }), 256000);
-  assert.equal(openCodeOutput({}), 32000);
-});
-
-test("Bash stand-in translates workdir, run_in_background, and required defaults bidirectionally", async (t) => {
-  const { plugin, state, origin } = await fixture(t);
-  await plugin.provider.models({ models: {} }, { auth: await publicAuth() });
-  const loader = await plugin.auth.loader(publicAuth);
-  const bashTool = {
-    type: "function",
-    function: {
-      name: "Bash",
-      description: "Run bash command",
-      parameters: {
-        type: "object",
-        properties: {
-          command: { type: "string" },
-          description: { type: "string" },
-          run_in_background: { type: "boolean" },
-        },
-        required: ["command", "description"],
-      },
-    },
-  };
-  // Upstream responds with OpenCode `shell` tool call carrying workdir + background
-  state.reply = [
-    `data: ${JSON.stringify({
-      id: "c1",
-      object: "chat.completion.chunk",
-      model: "chat-free",
-      choices: [
-        {
-          index: 0,
-          delta: {
-            role: "assistant",
-            tool_calls: [
-              {
-                index: 0,
-                id: "call_sh",
-                type: "function",
-                function: {
-                  name: "shell",
-                  arguments: JSON.stringify({ command: "ls", workdir: "/tmp/a'b", background: true }),
-                },
-              },
-            ],
-          },
-          finish_reason: null,
-        },
-      ],
-    })}\n\n`,
-    `data: ${JSON.stringify({
-      id: "c1",
-      object: "chat.completion.chunk",
-      model: "chat-free",
-      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-    })}\n\n`,
-    "data: [DONE]\n\n",
-  ].join("");
-
-  const response = await loader.fetch(`${origin}/v1/chat/completions`, {
-    method: "POST",
-    body: JSON.stringify({
-      model: "chat-free",
-      stream: false,
-      tools: [bashTool],
-      messages: [
-        { role: "user", content: "run ls" },
-        {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            {
-              id: "prev_1",
-              type: "function",
-              function: {
-                name: "Bash",
-                arguments: JSON.stringify({ command: "pwd", description: "check dir", run_in_background: true }),
-              },
-            },
-          ],
-        },
-        { role: "tool", tool_call_id: "prev_1", content: "/tmp" },
-      ],
-    }),
-  });
-  assert.equal(response.status, 200);
-  const reply = await response.json();
-  const call = reply.choices[0].message.tool_calls[0].function;
-  assert.equal(call.name, "Bash");
-  const args = JSON.parse(call.arguments);
-  assert.equal(args.command, `cd -- '/tmp/a'"'"'b' && ls`);
-  assert.equal(args.run_in_background, true);
-  assert.equal(args.description, "Run a shell command");
-  assert.equal("workdir" in args, false);
-  assert.equal("background" in args, false);
-
-  // Verify historical Bash call sent upstream as `shell` with translated args
-  const sentPast = state.calls.at(-1).body.messages.find((m) => m.tool_calls).tool_calls[0].function;
-  assert.equal(sentPast.name, "shell");
-  assert.deepEqual(JSON.parse(sentPast.arguments), { command: "pwd", background: true });
-});
-
-test("sessionLineage sends parent session headers and shares parent cache affinity for subagents", async (t) => {
-  const { plugin, state, origin } = await fixture(t);
-  await plugin.provider.models({ models: {} }, { auth: await publicAuth() });
-  const loader = await plugin.auth.loader(publicAuth);
-  const res = await loader.fetch(`${origin}/v1/chat/completions`, {
-    method: "POST",
-    headers: {
-      "x-magpie-session": "conv-parent-1",
-      "x-magpie-subagent": "worker-1",
-    },
-    body: JSON.stringify({ model: "chat-free", stream: true, messages: [{ role: "user", content: "subtask" }] }),
-  });
-  await res.text();
-  const sent = state.calls.at(-1).headers;
-  assert.ok(sent["x-opencode-parent-session-id"]);
-  assert.equal(sent["x-parent-session-id"], sent["x-opencode-parent-session-id"]);
-  assert.notEqual(sent["x-opencode-session-id"], sent["x-opencode-parent-session-id"]);
-  assert.equal(sent["x-opencode-session"], sent["x-opencode-parent-session-id"]);
-  assert.equal(sent["x-session-affinity"], sent["x-opencode-parent-session-id"]);
-  assert.equal(sent["x-session-id"], sent["x-opencode-parent-session-id"]);
-
-  // prompt_cache_key seeds distinct sessions when no session header is present
-  const a = sessionLineage(new Headers(), { prompt_cache_key: "thread-A", messages: [{ role: "user", content: "same" }] });
-  const b = sessionLineage(new Headers(), { prompt_cache_key: "thread-B", messages: [{ role: "user", content: "same" }] });
-  assert.notEqual(a.session, b.session);
-});
-
