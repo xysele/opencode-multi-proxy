@@ -1,6 +1,6 @@
 {
   "name": "@xysele/opencode-multi-proxy",
-  "version": "0.1.39",
+  "version": "0.1.40",
   "description": "OpenCode Zen free models through the public credential, with multi-proxy 429 failover and native streaming protocols",
   "type": "module",
   "main": "./opencode.mjs",
