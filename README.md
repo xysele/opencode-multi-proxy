@@ -1,9 +1,11 @@
 # OpenCode Zen Free Proxy
 
-OpenCode Zen 免费模型插件（多代理 429 自动切换版），基于上游 `@magpie-community/opencode-zen-free-auth` 同步维护。
+OpenCode Zen 免费模型插件（多代理 429 自动切换版）：
 
-- 包名：`@xysele/opencode-multi-proxy`
-- Provider ID：`opencode-multi-proxy`（可与上游 `opencode-zen-free` 同时安装并存）
+- **协议与抗 429 对齐**（主上游）：对齐 [yetone/magpie](https://github.com/yetone/magpie) 内置 OpenCode Zen 的 OpenCode 2.4.4 协议（请求体 `gzip` 压缩、完整 2.4.4 系统提示词、12 个核心工具完整 Schema、`Bash`→`shell` 双向适配、Chat 请求体字段整形、子代理父会话亲和）。
+- **插件框架与模型发现**（辅上游）：基于 [magpie-community/plugins](https://github.com/magpie-community/plugins) 的 `packages/zen-free`（自动模型发现、原生流式协议、SSE 断流保护）。
+- **包名**：`@xysele/opencode-multi-proxy`
+- **Provider ID**：`opencode-multi-proxy`（可与原版 `opencode-zen-free` 及 Magpie 内置 OpenCode Zen 同时并存）
 
 ## 安装与登录
 
@@ -16,7 +18,10 @@ magpie plugin login opencode-multi-proxy
 
 ## 配置多代理（429 自动切换）
 
-仅支持 `http://` 和 `https://` 代理（不支持 `socks5://`）。请求会粘滞使用当前可用代理，遇到 HTTP `429` 或网络错误时自动冷却并切换到下一个代理；当所有代理都返回 `429` 时透传最后的 `429` 响应。
+仅支持 `http://` 和 `https://` 代理（不支持 `socks5://`）：
+- 请求粘滞使用当前可用代理，遇到 HTTP `429` 或网络错误时自动冷却（优先遵循响应头 `retry-after-ms`，其次 `retry-after`，默认 `cooldownMs`）并切换到下一个代理；当所有代理都返回 `429` 时透传最后的 `429` 响应。
+- 当代理池已配置时，会显式传入 Bun 的 `proxy` 参数，**覆盖** Magpie 提供商页面的单代理设置；当代理池为空时，回退走 Magpie 默认/提供商代理或直连。
+- 启动、切换代理与 429 诊断均会输出带 `[opencode-multi-proxy]` 前缀的**脱敏日志**（账号密码自动隐藏为 `***@host:port`），方便在 Magpie 插件日志中排查。
 
 ### 方式一：在 Magpie 插件选项中配置（推荐）
 
